@@ -14,6 +14,20 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+#if defined(__linux__)
+  #include <dirent.h>
+  #include <unistd.h>
+#endif
+
+// Matrix kernels write a code identifying which compile-time branch actually ran on the
+// device (0 = unsupported). This is what ends up in the JSON `matrix_kernels` block, so a
+// result file always says which instruction produced its TFLOP/s number.
+enum KernelPath : int {
+    KP_NONE = 0, KP_GFX90A = 90, KP_GFX942 = 942, KP_GFX950 = 950, KP_CUDA = 1 // CUDA adds __CUDA_ARCH__
+};
 
 // 1A. Coalesced 128-bit (float4) global copy
 __global__ void k_copy_vec4(const float4* __restrict__ src,
@@ -103,7 +117,7 @@ __global__ void k_fp32_sfu(float* out, float a) {
 __global__ void k_bf16_matrix(float* out, int* supported) {
 #if defined(__gfx950__)
     // AMD CDNA4 (MI350X / MI355X): 16x16x32 BF16 MFMA = 16,384 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX950;
     using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
     using fp32x4 = float  __attribute__((ext_vector_type(4)));
     float s0 = 0.73f + 0.001f * (float)(threadIdx.x & 31);
@@ -124,7 +138,11 @@ __global__ void k_bf16_matrix(float* out, int* supported) {
     if (d0[0] + d1[0] + d2[0] + d3[0] == -999999.0f) out[threadIdx.x] = d0[0];
 #elif defined(__gfx942__) || defined(__gfx90a__)
     // AMD CDNA2/CDNA3 (MI250X / MI300X / MI325X): 16x16x16 BF16 MFMA = 8,192 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+  #if defined(__gfx90a__)
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX90A;
+  #else
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX942;
+  #endif
     using bf16x4_raw = short __attribute__((ext_vector_type(4)));
     using fp32x4     = float __attribute__((ext_vector_type(4)));
     short p0 = (short)(0x3c5a ^ ((threadIdx.x & 15) * 0x0111));
@@ -145,7 +163,7 @@ __global__ void k_bf16_matrix(float* out, int* supported) {
     if (d0[0] + d1[0] + d2[0] + d3[0] == -999999.0f) out[threadIdx.x] = d0[0];
 #elif defined(__CUDACC__) && (__CUDA_ARCH__ >= 800)
     // NVIDIA Ampere / Ada / Hopper / Blackwell: 16x16x16 BF16 WMMA = 8,192 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_CUDA + __CUDA_ARCH__;
     using namespace nvcuda;
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a0, a1;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b0, b1;
@@ -178,7 +196,7 @@ __global__ void k_bf16_matrix(float* out, int* supported) {
 __global__ void k_fp8_matrix(float* out, int* supported) {
 #if defined(__gfx950__)
     // AMD CDNA4: 16x16x128 scaled f8f6f4 with cbsz=0, blgp=0 (FP8 E4M3) = 65,536 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX950;
     using i8x8   = int   __attribute__((ext_vector_type(8)));
     using fp32x4 = float __attribute__((ext_vector_type(4)));
     int t = (threadIdx.x * 0x01010101) & 0x3f3f3f3f;
@@ -198,7 +216,7 @@ __global__ void k_fp8_matrix(float* out, int* supported) {
     if (d0[0] + d1[0] + d2[0] + d3[0] == -999999.0f) out[threadIdx.x] = d0[0];
 #elif defined(__gfx942__)
     // AMD CDNA3 (MI300X / MI325X): 16x16x32 FP8 MFMA = 16,384 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX942;
     using fp32x4 = float __attribute__((ext_vector_type(4)));
     long t = (long)(threadIdx.x & 63) * 0x0101010101010101LL;
     long a0 = (0x38b42c9eb236a81cLL ^ t) & 0x7f7f7f7f7f7f7f7fLL;
@@ -216,7 +234,7 @@ __global__ void k_fp8_matrix(float* out, int* supported) {
     if (d0[0] + d1[0] + d2[0] + d3[0] == -999999.0f) out[threadIdx.x] = d0[0];
 #elif defined(__CUDACC__) && (__CUDA_ARCH__ >= 890)
     // NVIDIA Ada / Hopper / Blackwell: m16n8k32 FP8 e4m3 MMA = 8,192 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_CUDA + __CUDA_ARCH__;
     unsigned t = (threadIdx.x & 31) * 0x01010101u;
     unsigned a0=0x38b42c9eu^t, a1=0xb236a81cu^t, a2=0x349c2e14u^t, a3=0xa428b61eu^t;
     unsigned b0=0x2c9e38b4u^t, b1=0xa81cb236u^t;
@@ -252,7 +270,7 @@ __global__ void k_fp8_matrix(float* out, int* supported) {
 __global__ void k_fp4_matrix(float* out, int* supported) {
 #if defined(__gfx950__)
     // AMD CDNA4 (MI350X / MI355X): 16x16x128 scaled f8f6f4 with cbsz=4, blgp=4 (FP4 E2M1) = 65,536 FLOPs/inst
-    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = 1;
+    if (blockIdx.x == 0 && threadIdx.x == 0) *supported = KP_GFX950;
     using i8x8   = int   __attribute__((ext_vector_type(8)));
     using fp32x4 = float __attribute__((ext_vector_type(4)));
     int t = (threadIdx.x * 0x11111111);
@@ -289,6 +307,8 @@ float bench_gpu_ms(int reps, Fn fn) {
     GPU_CHECK(gpuEventCreate(&t1));
     GPU_CHECK(gpuEventRecord(t0));
     for (int i = 0; i < reps; ++i) fn();
+    // Surface launch failures (e.g. hipErrorNoBinaryForGpu) instead of timing empty launches
+    GPU_CHECK(gpuGetLastError());
     GPU_CHECK(gpuEventRecord(t1));
     GPU_CHECK(gpuEventSynchronize(t1));
     float ms = 0.0f;
@@ -296,6 +316,129 @@ float bench_gpu_ms(int reps, Fn fn) {
     GPU_CHECK(gpuEventDestroy(t0));
     GPU_CHECK(gpuEventDestroy(t1));
     return ms / reps;
+}
+
+// ---------------------------------------------------------------------------
+// Run metadata: driver / runtime / firmware / cache topology (written to JSON)
+// ---------------------------------------------------------------------------
+static std::string trim(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+}
+
+static std::string read_first_line(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return "";
+    char buf[512];
+    std::string s = std::fgets(buf, sizeof(buf), f) ? buf : "";
+    std::fclose(f);
+    return trim(s);
+}
+
+static std::string json_str(const std::string& s) {
+    std::string o = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+        else o += c;
+    }
+    return o + "\"";
+}
+
+static std::vector<std::string> list_dir(const std::string& path) {
+    std::vector<std::string> out;
+#if defined(__linux__)
+    if (DIR* d = opendir(path.c_str())) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] != '.') out.push_back(e->d_name);
+        }
+        closedir(d);
+    }
+    std::sort(out.begin(), out.end());
+#else
+    (void)path;
+#endif
+    return out;
+}
+
+static std::string pci_sysfs_path(const gpuDeviceProp_t& p) {
+    char b[64];
+    snprintf(b, sizeof(b), "/sys/bus/pci/devices/%04x:%02x:%02x.0", p.pciDomainID, p.pciBusID, p.pciDeviceID);
+    return b;
+}
+
+// Firmware blobs loaded by amdgpu for this PCI device (mec, rlc, smc, sos, sdma, ta_xgmi, ...)
+static std::vector<std::pair<std::string, std::string>> read_firmware(const gpuDeviceProp_t& p) {
+    std::vector<std::pair<std::string, std::string>> fw;
+    std::string dir = pci_sysfs_path(p) + "/fw_version";
+    for (const auto& n : list_dir(dir)) {
+        std::string v = read_first_line(dir + "/" + n);
+        if (v.empty()) continue;
+        std::string key = n;
+        const std::string suf = "_fw_version";
+        if (key.size() > suf.size() && key.compare(key.size() - suf.size(), suf.size(), suf) == 0)
+            key.resize(key.size() - suf.size());
+        fw.emplace_back(key, v);
+    }
+    return fw;
+}
+
+// Last-level on-die cache from the KFD topology. On MI300X/MI355X, `l2CacheSize` reports
+// only the 4 MiB per-XCD L2; the 256 MiB Infinity Cache (MALL) is the real "L2 cliff".
+// Returns 0 if the topology isn't available (non-Linux / NVIDIA), caller falls back to L2.
+static double read_llc_mib(const gpuDeviceProp_t& p, int* llc_level) {
+    *llc_level = 0;
+    const std::string root = "/sys/class/kfd/kfd/topology/nodes";
+    long want_loc = ((long)p.pciBusID << 8) | ((long)p.pciDeviceID << 3);
+    for (const auto& node : list_dir(root)) {
+        std::string props = root + "/" + node + "/properties";
+        FILE* f = std::fopen(props.c_str(), "r");
+        if (!f) continue;
+        long loc = -1, dom = -1;
+        char key[128]; long long val;
+        while (std::fscanf(f, "%127s %lld", key, &val) == 2) {
+            if (std::strcmp(key, "location_id") == 0) loc = (long)val;
+            else if (std::strcmp(key, "domain") == 0) dom = (long)val;
+        }
+        std::fclose(f);
+        if (loc != want_loc || dom != (long)p.pciDomainID) continue;
+
+        long long best_kb = 0;
+        std::string cdir = root + "/" + node + "/caches";
+        for (const auto& c : list_dir(cdir)) {
+            FILE* cf = std::fopen((cdir + "/" + c + "/properties").c_str(), "r");
+            if (!cf) continue;
+            int lvl = 0; long long kb = 0;
+            while (std::fscanf(cf, "%127s %lld", key, &val) == 2) {
+                if (std::strcmp(key, "level") == 0) lvl = (int)val;
+                else if (std::strcmp(key, "size") == 0) kb = val;
+            }
+            std::fclose(cf);
+            if (lvl > *llc_level || (lvl == *llc_level && kb > best_kb)) { *llc_level = lvl; best_kb = kb; }
+        }
+        return best_kb / 1024.0;
+    }
+    return 0.0;
+}
+
+static std::string kernel_path_name(int code, const char* prec) {
+    const bool bf16 = std::strcmp(prec, "bf16") == 0, fp8 = std::strcmp(prec, "fp8") == 0;
+    char b[128];
+    if (code == KP_GFX950) {
+        if (bf16) return "gfx950 v_mfma_f32_16x16x32_bf16";
+        if (fp8)  return "gfx950 v_mfma_scale_f32_16x16x128_f8f6f4 (E4M3)";
+        return "gfx950 v_mfma_scale_f32_16x16x128_f8f6f4 cbsz:4 blgp:4 (E2M1)";
+    }
+    if (code == KP_GFX942) return bf16 ? "gfx942 v_mfma_f32_16x16x16_bf16" : "gfx942 v_mfma_f32_16x16x32_fp8_fp8";
+    if (code == KP_GFX90A) return "gfx90a v_mfma_f32_16x16x16_bf16";
+    if (code > KP_CUDA) {
+        int sm = (code - KP_CUDA) / 10;
+        snprintf(b, sizeof(b), bf16 ? "sm_%d wmma 16x16x16 bf16" : "sm_%d mma.sync m16n8k32 e4m3", sm);
+        return b;
+    }
+    return "unsupported";
 }
 
 static void format_bytes(size_t bytes, char* buf, size_t cap) {
@@ -325,11 +468,43 @@ int main(int argc, char** argv) {
     double l2_mib = prop.l2CacheSize / (1024.0 * 1024.0);
     double vram_gib = prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);
 
+    // --- Run metadata: what driver/runtime/firmware produced these numbers ---
+    // NOTE: none of this changes which kernels run. Kernel variants are fixed at compile time
+    // per --offload-arch / -arch (e.g. __gfx950__); the runtime just loads the matching code
+    // object. Driver + firmware DO change clocks, launch latency and P2P, so we record them.
+    int drv_ver = 0, rt_ver = 0;
+    (void)gpuDriverGetVersion(&drv_ver);
+    (void)gpuRuntimeGetVersion(&rt_ver);
+    char arch_name[128], build_tk[64];
+    gpuArchName(prop, arch_name, sizeof(arch_name));
+    gpuBuildToolkit(build_tk, sizeof(build_tk));
+    std::string kmd_ver   = read_first_line(std::string("/sys/module/") + GPU_KMD_MODULE + "/version");
+    std::string rocm_ver  = read_first_line("/opt/rocm/.info/version");
+    std::string kernel_os = read_first_line("/proc/sys/kernel/osrelease");
+    auto firmware = read_firmware(prop);
+    char pci_id[32];
+    snprintf(pci_id, sizeof(pci_id), "%04x:%02x:%02x.0", prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+    char host[256] = "unknown";
+#if defined(__linux__)
+    gethostname(host, sizeof(host) - 1);
+#endif
+    char ts[32];
+    std::time_t now = std::time(nullptr);
+    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
+
+    // Last-level cache (Infinity Cache on CDNA3/4) drives the "cache peak -> HBM" cliff
+    int llc_level = 0;
+    double llc_mib = read_llc_mib(prop, &llc_level);
+    if (llc_mib < l2_mib) { llc_mib = l2_mib; llc_level = 2; }
+
     printf("==========================================================================\n");
     printf("  GPU Roofline Probe (%s)\n", GPU_BACKEND_NAME);
-    printf("  Device 0 : %s  (%d GPUs visible)\n", prop.name, dev_count);
-    printf("  Arch     : %d SMs/CUs | %.1f GiB HBM/VRAM | %.1f MiB L2 Cache | Wave=%d\n",
-           sms, vram_gib, l2_mib, GPU_WAVE_SIZE);
+    printf("  Device 0 : %s [%s] @ %s  (%d GPUs visible)\n", prop.name, arch_name, pci_id, dev_count);
+    printf("  Arch     : %d SMs/CUs | %.1f GiB HBM/VRAM | %.1f MiB L2 | %.0f MiB LLC (L%d) | Wave=%d\n",
+           sms, vram_gib, l2_mib, llc_mib, llc_level, GPU_WAVE_SIZE);
+    printf("  Software : %s driver %s | runtime %d | driver API %d | built with %s%s%s\n",
+           GPU_KMD_MODULE, kmd_ver.empty() ? "?" : kmd_ver.c_str(), rt_ver, drv_ver, build_tk,
+           rocm_ver.empty() ? "" : " | ROCm ", rocm_ver.c_str());
     printf("==========================================================================\n\n");
 
     const size_t HBM_BYTES = 1ULL * 1024 * 1024 * 1024; // 1 GiB (2 GiB R+W >> L2)
@@ -386,7 +561,7 @@ int main(int argc, char** argv) {
         return sup_out ? ((waves * 268435456.0) / (ms * 1e-3)) / 1e12 : 0.0;
     };
 
-    int host_sup = 0, fp8_sup = 0, fp4_sup = 0;
+    int host_sup = 0, fp8_sup = 0, fp4_sup = 0; // KernelPath code of the branch that ran
     double mat_tflops = probe_matrix([&]{ k_bf16_matrix<<<sms * 8, 256>>>((float*)d_y, d_sup); }, host_sup);
     double fp8_tflops = probe_matrix([&]{ k_fp8_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp8_sup);
     double fp4_tflops = probe_matrix([&]{ k_fp4_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp4_sup);
@@ -605,8 +780,8 @@ int main(int argc, char** argv) {
         const char* regime = "HBM BW-Bound";
         if (sweep_us[s] < eager_us * 3.0) {
             regime = "Latency-Bound";
-        } else if (SWEEP_RW_BYTES[s] <= (size_t)(l2_mib * 1024.0 * 1024.0 * 0.9)) {
-            regime = "L2 Cache Peak";
+        } else if (SWEEP_RW_BYTES[s] <= (size_t)(llc_mib * 1024.0 * 1024.0 * 0.9)) {
+            regime = llc_level >= 3 ? "LLC/MALL Peak" : "L2 Cache Peak";
         }
         printf("  %-10s | %6.1f us | %6.2f TB/s | [%s] | %s\n",
                sz, sweep_us[s], sweep_tbs[s], bar_str, regime);
@@ -654,12 +829,42 @@ int main(int argc, char** argv) {
                 "  \"pcie_h2d_gbs\": %.2f,\n"
                 "  \"pcie_d2h_gbs\": %.2f,\n"
                 "  \"p2p_read_gbs\": %.2f,\n"
-                "  \"p2p_all_ring_gbs\": %.2f\n"
-                "}\n",
+                "  \"p2p_all_ring_gbs\": %.2f,\n",
                 prop.name, GPU_BACKEND_NAME, dev_count, sms, vram_gib, l2_mib,
                 GPU_WAVE_SIZE, hbm_tbs, hbm_read_tbs, bad_tbs, l2_tbs, lds_tbs,
                 valu_tflops, sfu_tops, mat_tflops, fp8_tflops, fp4_tflops,
                 cpu_enq_us, eager_us, graph_us, h2d_gbs, d2h_gbs, p2p_gbs, p2p_all_gbs);
+
+            // Cache topology: l2_mib stays the raw device-reported L2; llc_mib is the cliff.
+            std::fprintf(jf, "  \"llc_mib\": %.2f,\n  \"llc_level\": %d,\n", llc_mib, llc_level);
+
+            // Which compiled branch produced each matrix number
+            std::fprintf(jf, "  \"matrix_kernels\": {\n");
+            std::fprintf(jf, "    \"bf16\": %s,\n", json_str(kernel_path_name(host_sup, "bf16")).c_str());
+            std::fprintf(jf, "    \"fp8\": %s,\n",  json_str(kernel_path_name(fp8_sup,  "fp8")).c_str());
+            std::fprintf(jf, "    \"fp4\": %s\n",   json_str(kernel_path_name(fp4_sup,  "fp4")).c_str());
+            std::fprintf(jf, "  },\n");
+
+            // Software stack + firmware that produced these numbers
+            std::fprintf(jf, "  \"run\": {\n");
+            std::fprintf(jf, "    \"timestamp_utc\": %s,\n", json_str(ts).c_str());
+            std::fprintf(jf, "    \"hostname\": %s,\n", json_str(host).c_str());
+            std::fprintf(jf, "    \"pci_bus_id\": %s,\n", json_str(pci_id).c_str());
+            std::fprintf(jf, "    \"arch\": %s,\n", json_str(arch_name).c_str());
+            std::fprintf(jf, "    \"kernel_module\": %s,\n", json_str(GPU_KMD_MODULE).c_str());
+            std::fprintf(jf, "    \"kernel_module_version\": %s,\n", json_str(kmd_ver).c_str());
+            std::fprintf(jf, "    \"driver_api_version\": %d,\n", drv_ver);
+            std::fprintf(jf, "    \"runtime_version\": %d,\n", rt_ver);
+            std::fprintf(jf, "    \"rocm_version\": %s,\n", json_str(rocm_ver).c_str());
+            std::fprintf(jf, "    \"build_toolkit\": %s,\n", json_str(build_tk).c_str());
+            std::fprintf(jf, "    \"build_compiler\": %s,\n", json_str(__VERSION__).c_str());
+            std::fprintf(jf, "    \"os_kernel\": %s,\n", json_str(kernel_os).c_str());
+            std::fprintf(jf, "    \"firmware\": {");
+            for (size_t i = 0; i < firmware.size(); ++i) {
+                std::fprintf(jf, "%s\n      %s: %s", i ? "," : "",
+                             json_str(firmware[i].first).c_str(), json_str(firmware[i].second).c_str());
+            }
+            std::fprintf(jf, "%s}\n  }\n}\n", firmware.empty() ? "" : "\n    ");
             std::fclose(jf);
             printf("Saved empirical hardware JSON to: %s\n", json_path);
         }

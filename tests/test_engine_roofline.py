@@ -162,6 +162,28 @@ class TestEngineRoofline(unittest.TestCase):
                 self.assertTrue(text.startswith("<svg "))
                 self.assertIn("</svg>", text)
 
+    def test_hw_json_llc_and_run_metadata(self):
+        # Newer probe JSON: raw 4 MiB per-XCD L2 + 256 MiB Infinity Cache + run/kernel metadata
+        hw_data = {
+            "device": "AMD Instinct MI355X", "sms_or_cus": 256, "vram_gib": 288.0,
+            "l2_mib": 4.0, "llc_mib": 256.0, "llc_level": 3,
+            "hbm_tbs": 5.8, "hbm_read_tbs": 6.3, "l2_tbs": 18.2, "shared_lds_tbs": 77.0,
+            "fp32_valu_tflops": 144.0, "fp32_sfu_tops": 41.0, "bf16_matrix_tflops": 1650.0,
+            "fp8_matrix_tflops": 3350.0, "fp4_matrix_tflops": 6650.0, "eager_launch_us": 2.5,
+            "graph_launch_us": 0.4, "pcie_h2d_gbs": 54.0, "p2p_read_gbs": 405.0, "p2p_all_ring_gbs": 355.0,
+            "matrix_kernels": {"bf16": "gfx950 v_mfma_f32_16x16x32_bf16", "fp8": "x", "fp4": "y"},
+            "run": {"kernel_module_version": "6.14.14", "firmware": {"smc": "0x04560400"}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            hw_p = Path(td) / "hw.json"
+            hw_p.write_text(json.dumps(hw_data))
+            hw = er.load_hw_json(hw_p)
+            self.assertAlmostEqual(hw.l2_mib, 256.0)  # cliff uses LLC, not the 4 MiB L2
+
+            del hw_data["llc_mib"]  # older JSON without llc_mib still loads
+            hw_p.write_text(json.dumps(hw_data))
+            self.assertAlmostEqual(er.load_hw_json(hw_p).l2_mib, 4.0)
+
     def test_demangle_and_model_bound_trace(self):
         self.assertEqual(
             er.shorten_kernel_name("_ZN5aiter26cross_device_reduce_1stageINS_8RankDataEEE"),

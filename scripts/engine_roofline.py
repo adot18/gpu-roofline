@@ -140,7 +140,9 @@ def load_hw_json(path: Path) -> HardwareProfile:
         name=dev,
         sms_or_cus=int(d["sms_or_cus"]),
         vram_gib=float(d["vram_gib"]),
-        l2_mib=float(d["l2_mib"]),
+        # `l2_mib` in this profile means "on-die cache cliff". Newer probe JSON reports the
+        # last-level cache separately (MI300X/MI355X: 4 MiB L2 vs 256 MiB Infinity Cache).
+        l2_mib=max(float(d["l2_mib"]), float(d.get("llc_mib", 0.0))),
         hbm_tbs=hbm,
         hbm_read_tbs=hbm_read,
         hbm_uncoalesced_tbs=float(d.get("hbm_uncoalesced_tbs", hbm * 0.08)),

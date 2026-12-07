@@ -50,6 +50,9 @@
   #define gpuGraphLaunch             hipGraphLaunch
   #define gpuGraphDestroy            hipGraphDestroy
   #define gpuGraphExecDestroy        hipGraphExecDestroy
+  #define gpuGetLastError            hipGetLastError
+  #define gpuDriverGetVersion        hipDriverGetVersion
+  #define gpuRuntimeGetVersion       hipRuntimeGetVersion
 
   inline void gpuHostMalloc(void** p, size_t bytes) { GPU_CHECK(hipHostMalloc(p, bytes, 0)); }
   inline void gpuHostFree(void* p)                  { GPU_CHECK(hipHostFree(p)); }
@@ -59,6 +62,16 @@
 
   constexpr int GPU_WAVE_SIZE = 64; // AMD CDNA wavefront = 64 lanes
   constexpr const char* GPU_BACKEND_NAME = "AMD ROCm / HIP";
+  constexpr const char* GPU_KMD_MODULE   = "amdgpu";
+
+  // ISA name the runtime matched to a code object (e.g. "gfx950:sramecc+:xnack-")
+  inline void gpuArchName(const gpuDeviceProp_t& p, char* buf, size_t n) {
+      snprintf(buf, n, "%s", p.gcnArchName);
+  }
+  // Toolkit the binary was compiled against (not necessarily the installed runtime)
+  inline void gpuBuildToolkit(char* buf, size_t n) {
+      snprintf(buf, n, "HIP %d.%d.%d", HIP_VERSION_MAJOR, HIP_VERSION_MINOR, HIP_VERSION_PATCH);
+  }
 
 #elif defined(__CUDACC__)
   #include <cuda_runtime.h>
@@ -106,6 +119,9 @@
   #define gpuGraphLaunch             cudaGraphLaunch
   #define gpuGraphDestroy            cudaGraphDestroy
   #define gpuGraphExecDestroy        cudaGraphExecDestroy
+  #define gpuGetLastError            cudaGetLastError
+  #define gpuDriverGetVersion        cudaDriverGetVersion
+  #define gpuRuntimeGetVersion       cudaRuntimeGetVersion
 
   inline void gpuHostMalloc(void** p, size_t bytes) { GPU_CHECK(cudaMallocHost(p, bytes)); }
   inline void gpuHostFree(void* p)                  { GPU_CHECK(cudaFreeHost(p)); }
@@ -115,6 +131,14 @@
 
   constexpr int GPU_WAVE_SIZE = 32; // NVIDIA warp = 32 lanes
   constexpr const char* GPU_BACKEND_NAME = "NVIDIA CUDA";
+  constexpr const char* GPU_KMD_MODULE   = "nvidia";
+
+  inline void gpuArchName(const gpuDeviceProp_t& p, char* buf, size_t n) {
+      snprintf(buf, n, "sm_%d%d", p.major, p.minor);
+  }
+  inline void gpuBuildToolkit(char* buf, size_t n) {
+      snprintf(buf, n, "CUDA %d.%d", CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10);
+  }
 
 #else
   #error "Compile with `nvcc -x cu` (NVIDIA) or `hipcc -x hip` (AMD ROCm)."

@@ -55,7 +55,7 @@ Sweeping `B` from `4 KiB` to `2 GiB` (`./gpu_roofline` prints an ASCII chart in 
 1. **Regime 1 — Latency-Bound (`4 KiB` – `~2 MiB`):**
    Moving `4 KiB` takes `~2.2 µs`—almost the exact same time as moving `64 KiB` (`~2.3 µs`)! Why? Because `t_launch` (`~2 µs` of GPU dispatch + pipeline fill latency) dwarfs the actual wire transfer time (`64 KiB / 18 TB/s = 0.0035 µs`). Tiny per-token ops (`bs=1` norms, sampling, RoPE, tiny `AllReduce`s) live here: **more GB/s on the datasheet does zero good unless you fuse kernels or capture CUDA/HIP Graphs**.
 2. **Regime 2 — On-Chip L2 Cache Peak (`~16 MiB` – `~200 MiB` on MI300X/MI355X; `~8–40 MiB` on H100):**
-   The payload is finally large enough to amortize `t_launch`, *and* small enough to stay 100% inside the GPU's on-chip L2 SRAM (`50 MiB` on H100, `256 MiB` on MI300X/MI355X). Bandwidth surges to **`12–20 TB/s`** (`3x` faster than HBM!). Hot shared MoE experts, draft-model layers, and tile-reused activations live here.
+   The payload is finally large enough to amortize `t_launch`, *and* small enough to stay 100% inside the GPU's last-level on-die cache (`50 MiB` L2 on H100; on MI300X/MI355X the L2 is only `4 MiB` per XCD and the cliff is the `256 MiB` Infinity Cache / MALL, which the probe reads from the KFD topology as `llc_mib`). Bandwidth surges to **`12–20 TB/s`** (`3x` faster than HBM!). Hot shared MoE experts, draft-model layers, and tile-reused activations live here.
 3. **Regime 3 — HBM Bandwidth Plateau (`>= 512 MiB`, past the L2 Cliff):**
    Once working-set bytes exceed L2 capacity, cache lines evict before reuse and throughput drops onto the flat off-chip **HBM plateau** (`~3.0 TB/s` H100, `~4.2–4.5 TB/s` MI300X, `~5.8–6.2 TB/s` MI355X). Streaming multi-gigabyte LLM weights and long-context KV caches lives here.
 
@@ -79,6 +79,16 @@ Sweeping `B` from `4 KiB` to `2 GiB` (`./gpu_roofline` prints an ASCII chart in 
 ---
 
 ## Plotting Live `SGLang` / `vLLM` Kernels & Models Across All 4 Bottleneck Planes
+
+### What `--json` records
+
+Besides every measured ceiling, the JSON carries enough context to compare runs across nodes and software stacks:
+
+- `l2_mib` (device-reported L2) and `llc_mib` / `llc_level` (last-level cache that sets the cache to HBM cliff)
+- `matrix_kernels`: the instruction that produced each BF16 / FP8 / FP4 number (e.g. `gfx950 v_mfma_scale_f32_16x16x128_f8f6f4 cbsz:4 blgp:4 (E2M1)`), reported by the kernel that actually ran
+- `run`: timestamp, hostname, PCI bus ID, ISA (`gcnArchName` / `sm_XX`), kernel-module (`amdgpu`/`nvidia`) version, driver/runtime API versions, ROCm version, build toolkit + compiler, OS kernel, and per-GPU firmware (`mec`, `rlc`, `smc`, `sos`, `ta_xgmi`, ...)
+
+The driver does **not** change which kernels run. Variants are selected at compile time per `--offload-arch` / `-arch`, and the runtime loads the matching code object. Driver and firmware **do** change clocks under power limits, launch latency and P2P, so they are recorded with the numbers.
 
 A classical 2D Roofline plot (`FLOPs/s` vs. `FLOPs/Byte`) only captures **Compute vs. HBM**—hiding kernel launch gaps, `NVLink`/`xGMI` collective latency, L2 cliffs, and MoE tile-padding waste. `scripts/engine_roofline.py` plots **all four orthogonal hardware dimensions** side-by-side against `./gpu_roofline --json hw.json`:
 
