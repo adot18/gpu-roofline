@@ -25,6 +25,11 @@ Datasheet specs (*"8 TB/s HBM, 2.5 PFLOP/s BF16"*) rarely match the **achievable
 make              # Auto-detects nvcc (NVIDIA) or hipcc (AMD gfx942 + gfx950 fat binary)
 ./gpu_roofline --csv mi355x.csv
 
+# Run only some tests (names or groups), or skip some. Prints per-test + total wall time.
+./gpu_roofline --list                                 # tests: hbm l2 lds valu sfu bf16 fp8 fp4 launch pcie p2p sweep
+./gpu_roofline --only hbm,matrix --json hw.json       # groups: memory compute matrix dispatch links all
+./gpu_roofline --skip p2p,sweep
+
 # Build and run the 5 step-by-step learning exercises:
 make exercises
 ./exercises/01_hbm_coalescing
@@ -85,6 +90,7 @@ Sweeping `B` from `4 KiB` to `2 GiB` (`./gpu_roofline` prints an ASCII chart in 
 Besides every measured ceiling, the JSON carries enough context to compare runs across nodes and software stacks:
 
 - `l2_mib` (device-reported L2) and `llc_mib` / `llc_level` (last-level cache that sets the cache to HBM cliff)
+- `tests_run` and `timing_s` (wall-clock seconds per test, including warmup and TDP soak, plus `setup` and `total`). Metrics from tests that were not run are `null`; `engine_roofline.py` fills them from the closest preset and prints which ones it filled
 - `matrix_kernels`: the instruction that produced each BF16 / FP8 / FP4 number (e.g. `gfx950 v_mfma_scale_f32_16x16x128_f8f6f4 cbsz:4 blgp:4 (E2M1)`), reported by the kernel that actually ran
 - `run`: timestamp, hostname, PCI bus ID, ISA (`gcnArchName` / `sm_XX`), kernel-module (`amdgpu`/`nvidia`) version, driver/runtime API versions, ROCm version, build toolkit + compiler, OS kernel, and per-GPU firmware (`mec`, `rlc`, `smc`, `sos`, `ta_xgmi`, ...)
 

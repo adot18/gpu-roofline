@@ -105,10 +105,44 @@ HW_PRESETS: Dict[str, HardwareProfile] = {
 }
 
 
+# JSON metric key -> HardwareProfile attribute used to fill gaps from partial runs
+_JSON_TO_PROFILE = {
+    "hbm_tbs": "hbm_tbs", "hbm_read_tbs": "hbm_read_tbs", "hbm_uncoalesced_tbs": "hbm_uncoalesced_tbs",
+    "l2_tbs": "l2_tbs", "shared_lds_tbs": "lds_tbs", "fp32_valu_tflops": "fp32_valu_tflops",
+    "fp32_sfu_tops": "fp32_sfu_tops", "bf16_matrix_tflops": "bf16_matrix_tflops",
+    "fp8_matrix_tflops": "fp8_matrix_tflops", "fp4_matrix_tflops": "fp4_matrix_tflops",
+    "eager_launch_us": "eager_launch_us", "graph_launch_us": "graph_launch_us",
+    "pcie_h2d_gbs": "pcie_gbs", "pcie_d2h_gbs": "pcie_gbs",
+    "p2p_read_gbs": "p2p_gbs", "p2p_all_ring_gbs": "p2p_all_gbs",
+}
+
+
+def _closest_preset(device: str) -> Optional[str]:
+    low = device.lower()
+    for key, pats in (("mi355x", ("355", "350")), ("mi300x", ("300", "325")), ("h100", ("h100",)), ("b200", ("b200", "b300"))):
+        if any(p in low for p in pats):
+            return key
+    return None
+
+
 def load_hw_json(path: Path) -> HardwareProfile:
     d = json.loads(path.read_text())
     dev = d.get("device", path.stem)
     low = dev.lower()
+
+    # Partial runs (`--only` / `--skip`) write skipped metrics as null -> fill from preset
+    missing = [k for k in _JSON_TO_PROFILE if k in d and d[k] is None]
+    if missing:
+        preset = _closest_preset(dev)
+        if preset is None:
+            raise ValueError(
+                f"{path}: metrics not measured ({', '.join(missing)}) and no preset matches '{dev}'. "
+                "Re-run ./gpu_roofline without --only/--skip."
+            )
+        for k in missing:
+            d[k] = getattr(HW_PRESETS[preset], _JSON_TO_PROFILE[k])
+        print(f"[hw] {path.name}: filled {len(missing)} unmeasured metric(s) from '{preset}' preset: "
+              f"{', '.join(missing)}", file=sys.stderr)
     if "355" in low or "350" in low:
         shbm, sbf16, sfp8, sfp4 = 8.0, 2500.0, 5000.0, 10000.0
     elif "300" in low or "325" in low:

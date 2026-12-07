@@ -184,6 +184,32 @@ class TestEngineRoofline(unittest.TestCase):
             hw_p.write_text(json.dumps(hw_data))
             self.assertAlmostEqual(er.load_hw_json(hw_p).l2_mib, 4.0)
 
+    def test_hw_json_partial_run_fills_nulls(self):
+        hw_data = {
+            "device": "AMD Instinct MI355X", "sms_or_cus": 256, "vram_gib": 288.0,
+            "l2_mib": 4.0, "llc_mib": 256.0,
+            "hbm_tbs": 5.9, "hbm_read_tbs": 6.4, "hbm_uncoalesced_tbs": 0.4,
+            "l2_tbs": None, "shared_lds_tbs": None, "fp32_valu_tflops": None, "fp32_sfu_tops": None,
+            "bf16_matrix_tflops": 1700.0, "fp8_matrix_tflops": None, "fp4_matrix_tflops": None,
+            "eager_launch_us": None, "graph_launch_us": None, "pcie_h2d_gbs": None,
+            "p2p_read_gbs": None, "p2p_all_ring_gbs": None,
+            "tests_run": ["hbm", "bf16"], "timing_s": {"hbm": 1.2, "bf16": 30.0, "total": 33.0},
+        }
+        preset = er.HW_PRESETS["mi355x"]
+        with tempfile.TemporaryDirectory() as td:
+            hw_p = Path(td) / "hw.json"
+            hw_p.write_text(json.dumps(hw_data))
+            hw = er.load_hw_json(hw_p)
+            self.assertAlmostEqual(hw.hbm_read_tbs, 6.4)            # measured value kept
+            self.assertAlmostEqual(hw.bf16_matrix_tflops, 1700.0)
+            self.assertAlmostEqual(hw.fp4_matrix_tflops, preset.fp4_matrix_tflops)  # null -> preset
+            self.assertAlmostEqual(hw.eager_launch_us, preset.eager_launch_us)
+
+            hw_data["device"] = "Mystery GPU"
+            hw_p.write_text(json.dumps(hw_data))
+            with self.assertRaises(ValueError):
+                er.load_hw_json(hw_p)
+
     def test_demangle_and_model_bound_trace(self):
         self.assertEqual(
             er.shorten_kernel_name("_ZN5aiter26cross_device_reduce_1stageINS_8RankDataEEE"),

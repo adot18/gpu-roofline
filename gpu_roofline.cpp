@@ -8,6 +8,8 @@
 //   ./gpu_roofline                           # Run probe + print ASCII sweep graph
 //   ./gpu_roofline --json hw.json            # Export empirical ceilings for engine_roofline.py
 //   ./gpu_roofline --csv sweep.csv           # Export 4 KiB..2 GiB sweep for plot_sweep.py
+//   ./gpu_roofline --only hbm,matrix         # Run a subset (tests or groups); see --list
+//   ./gpu_roofline --skip p2p,sweep          # Run everything except these
 // ============================================================================
 
 #include "gpu_compat.h"
@@ -447,16 +449,119 @@ static void format_bytes(size_t bytes, char* buf, size_t cap) {
     else                            snprintf(buf, cap, "%4zu KiB", bytes >> 10);
 }
 
+// ---------------------------------------------------------------------------
+// Test selection (--only / --skip / --list) and per-test wall-clock timing
+// ---------------------------------------------------------------------------
+enum TestId { T_HBM, T_L2, T_LDS, T_VALU, T_SFU, T_BF16, T_FP8, T_FP4, T_LAUNCH, T_PCIE, T_P2P, T_SWEEP, T_COUNT };
+
+struct TestInfo { const char* name; const char* desc; };
+static const TestInfo TESTS[T_COUNT] = {
+    {"hbm",    "[1]  HBM bandwidth: coalesced R+W, read-only, strided"},
+    {"l2",     "[2]  L2 cache bandwidth"},
+    {"lds",    "[3]  Shared memory / LDS bandwidth"},
+    {"valu",   "[4a] FP32 vector ALU TFLOP/s"},
+    {"sfu",    "[4b] FP32 SFU (exp2/rsqrt) TOP/s"},
+    {"bf16",   "[5a] BF16 matrix / tensor cores"},
+    {"fp8",    "[5b] FP8 matrix / tensor cores"},
+    {"fp4",    "[5c] FP4 / MXFP4 matrix cores (gfx950 only)"},
+    {"launch", "[6]  CPU enqueue vs eager vs graph launch floor"},
+    {"pcie",   "[7]  Pinned PCIe H2D / D2H"},
+    {"p2p",    "[8]  GPU P2P 1-to-1 + all-GPU ring (needs >= 2 GPUs)"},
+    {"sweep",  "     4 KiB -> 2 GiB transfer-size sweep (CSV)"},
+};
+
+struct TestGroup { const char* name; std::vector<int> ids; };
+static const TestGroup GROUPS[] = {
+    {"memory",   {T_HBM, T_L2, T_LDS}},
+    {"compute",  {T_VALU, T_SFU, T_BF16, T_FP8, T_FP4}},
+    {"matrix",   {T_BF16, T_FP8, T_FP4}},
+    {"dispatch", {T_LAUNCH}},
+    {"links",    {T_PCIE, T_P2P}},
+    {"all",      {T_HBM, T_L2, T_LDS, T_VALU, T_SFU, T_BF16, T_FP8, T_FP4, T_LAUNCH, T_PCIE, T_P2P, T_SWEEP}},
+};
+
+static void print_usage(const char* argv0) {
+    printf("Usage: %s [--json hw.json] [--csv sweep.csv] [--only LIST | --skip LIST] [--list]\n\n", argv0);
+    printf("  --only LIST   run only these tests (comma-separated names or groups)\n");
+    printf("  --skip LIST   run everything except these tests\n");
+    printf("  --list        list tests and groups, then exit\n\n");
+    printf("Tests:\n");
+    for (int t = 0; t < T_COUNT; ++t) printf("  %-8s %s\n", TESTS[t].name, TESTS[t].desc);
+    printf("\nGroups:\n");
+    for (const auto& g : GROUPS) {
+        printf("  %-8s", g.name);
+        for (size_t i = 0; i < g.ids.size(); ++i) printf("%s%s", i ? "," : " ", TESTS[g.ids[i]].name);
+        printf("\n");
+    }
+    printf("\nExamples:\n  %s --only hbm,matrix --json hw.json\n  %s --skip p2p,sweep\n", argv0, argv0);
+}
+
+// Parse "a,b,group" into the selection mask; returns false on unknown names
+static bool parse_test_list(const char* list, bool* mask, bool value) {
+    std::string s(list);
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t comma = s.find(',', pos);
+        std::string tok = trim(s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+        pos = (comma == std::string::npos) ? s.size() + 1 : comma + 1;
+        if (tok.empty()) continue;
+        bool found = false;
+        for (int t = 0; t < T_COUNT; ++t) {
+            if (tok == TESTS[t].name) { mask[t] = value; found = true; }
+        }
+        for (const auto& g : GROUPS) {
+            if (tok == g.name) { for (int t : g.ids) mask[t] = value; found = true; }
+        }
+        if (!found) { fprintf(stderr, "Unknown test or group: '%s' (see --list)\n", tok.c_str()); return false; }
+    }
+    return true;
+}
+
+using steady = std::chrono::steady_clock;
+static double secs_since(steady::time_point t0) {
+    return std::chrono::duration<double>(steady::now() - t0).count();
+}
+
 int main(int argc, char** argv) {
+    const auto t_start = steady::now();
     const char* csv_path  = nullptr;
     const char* json_path = nullptr;
+    bool run[T_COUNT];
+    for (int t = 0; t < T_COUNT; ++t) run[t] = true;
+    bool saw_only = false, saw_skip = false;
+
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
             csv_path = argv[++i];
         } else if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) {
             json_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            if (!saw_only) for (int t = 0; t < T_COUNT; ++t) run[t] = false;
+            saw_only = true;
+            if (!parse_test_list(argv[++i], run, true)) return 2;
+        } else if (std::strcmp(argv[i], "--skip") == 0 && i + 1 < argc) {
+            saw_skip = true;
+            if (!parse_test_list(argv[++i], run, false)) return 2;
+        } else if (std::strcmp(argv[i], "--list") == 0 || std::strcmp(argv[i], "--help") == 0 ||
+                   std::strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
         }
     }
+    if (saw_only && saw_skip) {
+        fprintf(stderr, "Use either --only or --skip, not both.\n");
+        return 2;
+    }
+    if (csv_path && !run[T_SWEEP]) {
+        fprintf(stderr, "Note: --csv given but 'sweep' is not selected; no CSV will be written.\n");
+    }
+
+    double t_sec[T_COUNT] = {};   // wall seconds per test (incl. warmup + soak)
+    bool   ran[T_COUNT]   = {};   // actually executed (p2p may be selected but impossible)
 
     int dev_count = 0;
     GPU_CHECK(gpuGetDeviceCount(&dev_count));
@@ -497,6 +602,9 @@ int main(int argc, char** argv) {
     double llc_mib = read_llc_mib(prop, &llc_level);
     if (llc_mib < l2_mib) { llc_mib = l2_mib; llc_level = 2; }
 
+    std::string sel;
+    for (int t = 0; t < T_COUNT; ++t) if (run[t]) { sel += sel.empty() ? "" : ","; sel += TESTS[t].name; }
+
     printf("==========================================================================\n");
     printf("  GPU Roofline Probe (%s)\n", GPU_BACKEND_NAME);
     printf("  Device 0 : %s [%s] @ %s  (%d GPUs visible)\n", prop.name, arch_name, pci_id, dev_count);
@@ -505,7 +613,9 @@ int main(int argc, char** argv) {
     printf("  Software : %s driver %s | runtime %d | driver API %d | built with %s%s%s\n",
            GPU_KMD_MODULE, kmd_ver.empty() ? "?" : kmd_ver.c_str(), rt_ver, drv_ver, build_tk,
            rocm_ver.empty() ? "" : " | ROCm ", rocm_ver.c_str());
+    printf("  Tests    : %s\n", sel.empty() ? "(none)" : sel.c_str());
     printf("==========================================================================\n\n");
+    fflush(stdout);
 
     const size_t HBM_BYTES = 1ULL * 1024 * 1024 * 1024; // 1 GiB (2 GiB R+W >> L2)
     const size_t STRIDE_B  = 256ULL * 1024 * 1024;      // 256 MiB power-of-2
@@ -519,40 +629,81 @@ int main(int argc, char** argv) {
     GPU_CHECK(gpuMemset(d_x, 1, HBM_BYTES));
     GPU_CHECK(gpuMemset(d_y, 0, HBM_BYTES));
     GPU_CHECK(gpuMemset(d_sup, 0, sizeof(int)));
+    GPU_CHECK(gpuDeviceSynchronize());
+    const double setup_s = secs_since(t_start);
 
-    int copy_blocks = sms * 16;
-
-    // [1] HBM Bandwidth (Coalesced R+W, Read-Only Streaming, vs Strided)
-    float hbm_ms  = bench_gpu_ms(20, [&]{ k_copy_vec4<<<copy_blocks, 256>>>(d_x, d_y, HBM_BYTES / 16); });
-    float read_ms = bench_gpu_ms(20, [&]{ k_read_vec4<<<copy_blocks, 256>>>(d_x, (float*)d_y, HBM_BYTES / 16); });
-    float bad_ms  = bench_gpu_ms(10, [&]{ k_copy_strided<<<copy_blocks, 256>>>((float*)d_x, (float*)d_y, STRIDE_B / 4); });
-    double hbm_tbs      = (2.0 * HBM_BYTES) / (hbm_ms * 1e-3) / 1e12;
-    double hbm_read_tbs = (1.0 * HBM_BYTES) / (read_ms * 1e-3) / 1e12;
-    double bad_tbs      = (2.0 * STRIDE_B)  / (bad_ms * 1e-3) / 1e12;
-
-    // [2] L2 Cache Bandwidth
-    float l2_ms = bench_gpu_ms(200, [&]{ k_copy_vec4<<<copy_blocks, 256>>>(d_x, d_y, L2_BYTES / 16); });
-    double l2_tbs = (2.0 * L2_BYTES) / (l2_ms * 1e-3) / 1e12;
-
-    // [3] On-Chip Shared Memory / LDS
-    float lds_ms = bench_gpu_ms(50, [&]{ k_shared_bw<<<sms * 4, 256>>>(d_y); });
-    double lds_tbs = ((double)(sms * 4) * 256.0 * 1024.0 * 16.0) / (lds_ms * 1e-3) / 1e12;
-
-    // [4] FP32 Vector ALU & SFU (Transcendental) Compute
-    float valu_ms = bench_gpu_ms(10, [&]{ k_fp32_valu<<<sms * 8, 256>>>((float*)d_y, 1.00001f, 0.00001f); });
-    double valu_tflops = ((double)(sms * 8) * 256.0 * 8192.0 * 16.0) / (valu_ms * 1e-3) / 1e12;
-    float sfu_ms = bench_gpu_ms(10, [&]{ k_fp32_sfu<<<sms * 8, 256>>>((float*)d_y, 0.0001f); });
-    double sfu_tops = ((double)(sms * 8) * 256.0 * 2048.0 * 8.0) / (sfu_ms * 1e-3) / 1e12;
-
-    // [5] Matrix / Tensor Core Compute across Precisions (BF16, FP8, FP4)
     gpuStream_t tmp_s;
     GPU_CHECK(gpuStreamCreate(&tmp_s));
-    double waves = (double)(sms * 8) * (256.0 / GPU_WAVE_SIZE);
 
+    int copy_blocks = sms * 16;
+    double hbm_tbs = 0, hbm_read_tbs = 0, bad_tbs = 0, l2_tbs = 0, lds_tbs = 0;
+    double valu_tflops = 0, sfu_tops = 0, mat_tflops = 0, fp8_tflops = 0, fp4_tflops = 0;
+    double cpu_enq_us = 0, eager_us = 0, graph_us = 0, h2d_gbs = 0, d2h_gbs = 0;
+    double p2p_gbs = 0, p2p_all_gbs = 0;
+    int can_peer = 0;
+    int host_sup = 0, fp8_sup = 0, fp4_sup = 0; // KernelPath code of the branch that ran
+
+    auto begin_test = [&](int t) {
+        printf("  ... running %-7s", TESTS[t].name);
+        fflush(stdout);
+        return steady::now();
+    };
+    auto end_test = [&](int t, steady::time_point t0) {
+        t_sec[t] = secs_since(t0);
+        ran[t] = true;
+        printf(" %7.2f s\n", t_sec[t]);
+        fflush(stdout);
+    };
+
+    // [1] HBM Bandwidth (Coalesced R+W, Read-Only Streaming, vs Strided)
+    if (run[T_HBM]) {
+        auto t0 = begin_test(T_HBM);
+        float hbm_ms  = bench_gpu_ms(20, [&]{ k_copy_vec4<<<copy_blocks, 256>>>(d_x, d_y, HBM_BYTES / 16); });
+        float read_ms = bench_gpu_ms(20, [&]{ k_read_vec4<<<copy_blocks, 256>>>(d_x, (float*)d_y, HBM_BYTES / 16); });
+        float bad_ms  = bench_gpu_ms(10, [&]{ k_copy_strided<<<copy_blocks, 256>>>((float*)d_x, (float*)d_y, STRIDE_B / 4); });
+        hbm_tbs      = (2.0 * HBM_BYTES) / (hbm_ms * 1e-3) / 1e12;
+        hbm_read_tbs = (1.0 * HBM_BYTES) / (read_ms * 1e-3) / 1e12;
+        bad_tbs      = (2.0 * STRIDE_B)  / (bad_ms * 1e-3) / 1e12;
+        end_test(T_HBM, t0);
+    }
+
+    // [2] L2 Cache Bandwidth
+    if (run[T_L2]) {
+        auto t0 = begin_test(T_L2);
+        float l2_ms = bench_gpu_ms(200, [&]{ k_copy_vec4<<<copy_blocks, 256>>>(d_x, d_y, L2_BYTES / 16); });
+        l2_tbs = (2.0 * L2_BYTES) / (l2_ms * 1e-3) / 1e12;
+        end_test(T_L2, t0);
+    }
+
+    // [3] On-Chip Shared Memory / LDS
+    if (run[T_LDS]) {
+        auto t0 = begin_test(T_LDS);
+        float lds_ms = bench_gpu_ms(50, [&]{ k_shared_bw<<<sms * 4, 256>>>(d_y); });
+        lds_tbs = ((double)(sms * 4) * 256.0 * 1024.0 * 16.0) / (lds_ms * 1e-3) / 1e12;
+        end_test(T_LDS, t0);
+    }
+
+    // [4] FP32 Vector ALU & SFU (Transcendental) Compute
+    if (run[T_VALU]) {
+        auto t0 = begin_test(T_VALU);
+        float valu_ms = bench_gpu_ms(10, [&]{ k_fp32_valu<<<sms * 8, 256>>>((float*)d_y, 1.00001f, 0.00001f); });
+        valu_tflops = ((double)(sms * 8) * 256.0 * 8192.0 * 16.0) / (valu_ms * 1e-3) / 1e12;
+        end_test(T_VALU, t0);
+    }
+    if (run[T_SFU]) {
+        auto t0 = begin_test(T_SFU);
+        float sfu_ms = bench_gpu_ms(10, [&]{ k_fp32_sfu<<<sms * 8, 256>>>((float*)d_y, 0.0001f); });
+        sfu_tops = ((double)(sms * 8) * 256.0 * 2048.0 * 8.0) / (sfu_ms * 1e-3) / 1e12;
+        end_test(T_SFU, t0);
+    }
+
+    // [5] Matrix / Tensor Core Compute across Precisions (BF16, FP8, FP4)
+    double waves = (double)(sms * 8) * (256.0 / GPU_WAVE_SIZE);
     auto probe_matrix = [&](auto launch_fn, int& sup_out) -> double {
         GPU_CHECK(gpuMemset(d_sup, 0, sizeof(int)));
         // Warmup soak so power board settles at sustained TDP clock rather than boost
         for (int w = 0; w < 6; ++w) launch_fn();
+        GPU_CHECK(gpuGetLastError());
         GPU_CHECK(gpuDeviceSynchronize());
         float ms = bench_gpu_ms(20, launch_fn);
         sup_out = 0;
@@ -560,234 +711,320 @@ int main(int argc, char** argv) {
         GPU_CHECK(gpuStreamSynchronize(tmp_s));
         return sup_out ? ((waves * 268435456.0) / (ms * 1e-3)) / 1e12 : 0.0;
     };
-
-    int host_sup = 0, fp8_sup = 0, fp4_sup = 0; // KernelPath code of the branch that ran
-    double mat_tflops = probe_matrix([&]{ k_bf16_matrix<<<sms * 8, 256>>>((float*)d_y, d_sup); }, host_sup);
-    double fp8_tflops = probe_matrix([&]{ k_fp8_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp8_sup);
-    double fp4_tflops = probe_matrix([&]{ k_fp4_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp4_sup);
+    if (run[T_BF16]) {
+        auto t0 = begin_test(T_BF16);
+        mat_tflops = probe_matrix([&]{ k_bf16_matrix<<<sms * 8, 256>>>((float*)d_y, d_sup); }, host_sup);
+        end_test(T_BF16, t0);
+    }
+    if (run[T_FP8]) {
+        auto t0 = begin_test(T_FP8);
+        fp8_tflops = probe_matrix([&]{ k_fp8_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp8_sup);
+        end_test(T_FP8, t0);
+    }
+    if (run[T_FP4]) {
+        auto t0 = begin_test(T_FP4);
+        fp4_tflops = probe_matrix([&]{ k_fp4_matrix <<<sms * 8, 256>>>((float*)d_y, d_sup); }, fp4_sup);
+        end_test(T_FP4, t0);
+    }
 
     // [6] Kernel Launch Latency: CPU Async Enqueue vs Eager GPU vs Graph Replay
-    const int N_LAUNCH = 1000;
-    k_copy_vec4<<<copy_blocks, 256, 0, tmp_s>>>(d_x, d_y, HBM_BYTES / 16);
-    auto c0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64, 0, tmp_s>>>((float*)d_y);
-    auto c1 = std::chrono::high_resolution_clock::now();
-    GPU_CHECK(gpuStreamSynchronize(tmp_s));
-    double cpu_enq_us = std::chrono::duration<double, std::micro>(c1 - c0).count() / N_LAUNCH;
+    if (run[T_LAUNCH]) {
+        auto t0 = begin_test(T_LAUNCH);
+        const int N_LAUNCH = 1000;
+        k_copy_vec4<<<copy_blocks, 256, 0, tmp_s>>>(d_x, d_y, HBM_BYTES / 16);
+        auto c0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64, 0, tmp_s>>>((float*)d_y);
+        auto c1 = std::chrono::high_resolution_clock::now();
+        GPU_CHECK(gpuGetLastError());
+        GPU_CHECK(gpuStreamSynchronize(tmp_s));
+        cpu_enq_us = std::chrono::duration<double, std::micro>(c1 - c0).count() / N_LAUNCH;
 
-    float eager_total_ms = bench_gpu_ms(1, [&]{
-        for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64>>>((float*)d_y);
-    });
-    double eager_us = (eager_total_ms * 1000.0) / N_LAUNCH;
+        float eager_total_ms = bench_gpu_ms(1, [&]{
+            for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64>>>((float*)d_y);
+        });
+        eager_us = (eager_total_ms * 1000.0) / N_LAUNCH;
 
-    gpuGraph_t graph;
-    gpuGraphExec_t graph_exec;
-    GPU_CHECK(gpuStreamBeginCapture(tmp_s, gpuStreamCaptureModeGlobal));
-    for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64, 0, tmp_s>>>((float*)d_y);
-    GPU_CHECK(gpuStreamEndCapture(tmp_s, &graph));
-    gpuGraphInit(&graph_exec, graph);
-    GPU_CHECK(gpuGraphLaunch(graph_exec, tmp_s));
-    GPU_CHECK(gpuStreamSynchronize(tmp_s));
+        gpuGraph_t graph;
+        gpuGraphExec_t graph_exec;
+        GPU_CHECK(gpuStreamBeginCapture(tmp_s, gpuStreamCaptureModeGlobal));
+        for (int i = 0; i < N_LAUNCH; ++i) k_noop<<<1, 64, 0, tmp_s>>>((float*)d_y);
+        GPU_CHECK(gpuStreamEndCapture(tmp_s, &graph));
+        gpuGraphInit(&graph_exec, graph);
+        GPU_CHECK(gpuGraphLaunch(graph_exec, tmp_s));
+        GPU_CHECK(gpuStreamSynchronize(tmp_s));
 
-    gpuEvent_t e0, e1;
-    GPU_CHECK(gpuEventCreate(&e0)); GPU_CHECK(gpuEventCreate(&e1));
-    GPU_CHECK(gpuEventRecord(e0, tmp_s));
-    for (int r = 0; r < 10; ++r) GPU_CHECK(gpuGraphLaunch(graph_exec, tmp_s));
-    GPU_CHECK(gpuEventRecord(e1, tmp_s));
-    GPU_CHECK(gpuEventSynchronize(e1));
-    float graph_ms = 0.0f;
-    GPU_CHECK(gpuEventElapsedTime(&graph_ms, e0, e1));
-    double graph_us = (graph_ms * 1000.0) / (10.0 * N_LAUNCH);
+        gpuEvent_t e0, e1;
+        GPU_CHECK(gpuEventCreate(&e0)); GPU_CHECK(gpuEventCreate(&e1));
+        GPU_CHECK(gpuEventRecord(e0, tmp_s));
+        for (int r = 0; r < 10; ++r) GPU_CHECK(gpuGraphLaunch(graph_exec, tmp_s));
+        GPU_CHECK(gpuEventRecord(e1, tmp_s));
+        GPU_CHECK(gpuEventSynchronize(e1));
+        float graph_ms = 0.0f;
+        GPU_CHECK(gpuEventElapsedTime(&graph_ms, e0, e1));
+        graph_us = (graph_ms * 1000.0) / (10.0 * N_LAUNCH);
+
+        GPU_CHECK(gpuEventDestroy(e0));
+        GPU_CHECK(gpuEventDestroy(e1));
+        GPU_CHECK(gpuGraphExecDestroy(graph_exec));
+        GPU_CHECK(gpuGraphDestroy(graph));
+        end_test(T_LAUNCH, t0);
+    }
 
     // [7] Host Pinned PCIe Bandwidth (256 MiB H2D & D2H)
-    const size_t PCIE_BYTES = 256ULL * 1024 * 1024;
-    void* h_pinned = nullptr;
-    gpuHostMalloc(&h_pinned, PCIE_BYTES);
-    float h2d_ms = bench_gpu_ms(10, [&]{
-        GPU_CHECK(gpuMemcpyAsync(d_y, h_pinned, PCIE_BYTES, gpuMemcpyHostToDevice, tmp_s));
-        GPU_CHECK(gpuStreamSynchronize(tmp_s));
-    });
-    float d2h_ms = bench_gpu_ms(10, [&]{
-        GPU_CHECK(gpuMemcpyAsync(h_pinned, d_x, PCIE_BYTES, gpuMemcpyDeviceToHost, tmp_s));
-        GPU_CHECK(gpuStreamSynchronize(tmp_s));
-    });
-    double h2d_gbs = PCIE_BYTES / (h2d_ms * 1e-3) / 1e9;
-    double d2h_gbs = PCIE_BYTES / (d2h_ms * 1e-3) / 1e9;
-    gpuHostFree(h_pinned);
+    if (run[T_PCIE]) {
+        auto t0 = begin_test(T_PCIE);
+        const size_t PCIE_BYTES = 256ULL * 1024 * 1024;
+        void* h_pinned = nullptr;
+        gpuHostMalloc(&h_pinned, PCIE_BYTES);
+        float h2d_ms = bench_gpu_ms(10, [&]{
+            GPU_CHECK(gpuMemcpyAsync(d_y, h_pinned, PCIE_BYTES, gpuMemcpyHostToDevice, tmp_s));
+            GPU_CHECK(gpuStreamSynchronize(tmp_s));
+        });
+        float d2h_ms = bench_gpu_ms(10, [&]{
+            GPU_CHECK(gpuMemcpyAsync(h_pinned, d_x, PCIE_BYTES, gpuMemcpyDeviceToHost, tmp_s));
+            GPU_CHECK(gpuStreamSynchronize(tmp_s));
+        });
+        h2d_gbs = PCIE_BYTES / (h2d_ms * 1e-3) / 1e9;
+        d2h_gbs = PCIE_BYTES / (d2h_ms * 1e-3) / 1e9;
+        gpuHostFree(h_pinned);
+        end_test(T_PCIE, t0);
+    }
 
     // [8] Optional Peer-to-Peer (NVLink / xGMI): 1-to-1 AND All-GPU Concurrent Ring
-    double p2p_gbs = 0.0;
-    double p2p_all_gbs = 0.0;
-    int can_peer = 0;
-    if (dev_count >= 2) {
+    if (run[T_P2P] && dev_count >= 2) {
         GPU_CHECK(gpuDeviceCanAccessPeer(&can_peer, 0, 1));
-        if (can_peer) {
-            GPU_CHECK(gpuSetDevice(1));
-            float4* d_peer = nullptr;
-            GPU_CHECK(gpuMalloc(&d_peer, STRIDE_B));
-            GPU_CHECK(gpuMemset(d_peer, 1, STRIDE_B));
-            GPU_CHECK(gpuDeviceSynchronize());
-            GPU_CHECK(gpuSetDevice(0));
-            GPU_CHECK(gpuDeviceEnablePeerAccess(1, 0));
-            float p2p_ms = bench_gpu_ms(20, [&]{
-                k_copy_vec4<<<copy_blocks, 256>>>(d_peer, d_y, STRIDE_B / 16);
-            });
-            p2p_gbs = STRIDE_B / (p2p_ms * 1e-3) / 1e9;
-            GPU_CHECK(gpuSetDevice(1));
-            GPU_CHECK(gpuFree(d_peer));
-            GPU_CHECK(gpuSetDevice(0));
+    }
+    if (run[T_P2P] && can_peer) {
+        auto t0 = begin_test(T_P2P);
+        GPU_CHECK(gpuSetDevice(1));
+        float4* d_peer = nullptr;
+        GPU_CHECK(gpuMalloc(&d_peer, STRIDE_B));
+        GPU_CHECK(gpuMemset(d_peer, 1, STRIDE_B));
+        GPU_CHECK(gpuDeviceSynchronize());
+        GPU_CHECK(gpuSetDevice(0));
+        GPU_CHECK(gpuDeviceEnablePeerAccess(1, 0));
+        float p2p_ms = bench_gpu_ms(20, [&]{
+            k_copy_vec4<<<copy_blocks, 256>>>(d_peer, d_y, STRIDE_B / 16);
+        });
+        p2p_gbs = STRIDE_B / (p2p_ms * 1e-3) / 1e9;
+        GPU_CHECK(gpuSetDevice(1));
+        GPU_CHECK(gpuFree(d_peer));
+        GPU_CHECK(gpuSetDevice(0));
 
-            // [8b] Full-participation ring P2P across all visible GPUs (catches no-NVSwitch mesh drop)
-            int n_g = std::min(dev_count, 16);
-            float4* r_src[16] = {};
-            float4* r_dst[16] = {};
-            gpuStream_t r_stream[16] = {};
-            bool ring_ok = true;
+        // [8b] Full-participation ring P2P across all visible GPUs (catches no-NVSwitch mesh drop)
+        int n_g = std::min(dev_count, 16);
+        float4* r_src[16] = {};
+        float4* r_dst[16] = {};
+        gpuStream_t r_stream[16] = {};
+        bool ring_ok = true;
+        for (int g = 0; g < n_g; ++g) {
+            int peer = (g + 1) % n_g;
+            int cp = 0;
+            GPU_CHECK(gpuDeviceCanAccessPeer(&cp, g, peer));
+            if (!cp) { ring_ok = false; break; }
+        }
+        if (ring_ok && n_g >= 2) {
+            const size_t RING_B = 128ULL * 1024 * 1024;
             for (int g = 0; g < n_g; ++g) {
                 int peer = (g + 1) % n_g;
-                int cp = 0;
-                GPU_CHECK(gpuDeviceCanAccessPeer(&cp, g, peer));
-                if (!cp) { ring_ok = false; break; }
+                GPU_CHECK(gpuSetDevice(g));
+                GPU_CHECK(gpuStreamCreate(&r_stream[g]));
+                GPU_CHECK(gpuMalloc(&r_src[g], RING_B));
+                GPU_CHECK(gpuMalloc(&r_dst[g], RING_B));
+                GPU_CHECK(gpuMemset(r_src[g], 1, RING_B));
+                if (!(g == 0 && peer == 1)) {
+                    // Ignore error if peer access was already enabled
+                    (void)gpuDeviceEnablePeerAccess(peer, 0);
+                }
+                GPU_CHECK(gpuDeviceSynchronize());
             }
-            if (ring_ok && n_g >= 2) {
-                const size_t RING_B = 128ULL * 1024 * 1024;
+            (void)gpuGetLastError(); // clear any "already enabled" status
+            for (int w = 0; w < 2; ++w) {
                 for (int g = 0; g < n_g; ++g) {
                     int peer = (g + 1) % n_g;
                     GPU_CHECK(gpuSetDevice(g));
-                    GPU_CHECK(gpuStreamCreate(&r_stream[g]));
-                    GPU_CHECK(gpuMalloc(&r_src[g], RING_B));
-                    GPU_CHECK(gpuMalloc(&r_dst[g], RING_B));
-                    GPU_CHECK(gpuMemset(r_src[g], 1, RING_B));
-                    if (!(g == 0 && peer == 1)) {
-                        // Ignore error if peer access was already enabled
-                        (void)gpuDeviceEnablePeerAccess(peer, 0);
-                    }
-                    GPU_CHECK(gpuDeviceSynchronize());
-                }
-                for (int w = 0; w < 2; ++w) {
-                    for (int g = 0; g < n_g; ++g) {
-                        int peer = (g + 1) % n_g;
-                        GPU_CHECK(gpuSetDevice(g));
-                        k_copy_vec4<<<copy_blocks, 256, 0, r_stream[g]>>>(r_src[peer], r_dst[g], RING_B / 16);
-                    }
-                    for (int g = 0; g < n_g; ++g) {
-                        GPU_CHECK(gpuSetDevice(g));
-                        GPU_CHECK(gpuStreamSynchronize(r_stream[g]));
-                    }
-                }
-                auto t0 = std::chrono::high_resolution_clock::now();
-                for (int r = 0; r < 10; ++r) {
-                    for (int g = 0; g < n_g; ++g) {
-                        int peer = (g + 1) % n_g;
-                        GPU_CHECK(gpuSetDevice(g));
-                        k_copy_vec4<<<copy_blocks, 256, 0, r_stream[g]>>>(r_src[peer], r_dst[g], RING_B / 16);
-                    }
+                    k_copy_vec4<<<copy_blocks, 256, 0, r_stream[g]>>>(r_src[peer], r_dst[g], RING_B / 16);
                 }
                 for (int g = 0; g < n_g; ++g) {
                     GPU_CHECK(gpuSetDevice(g));
                     GPU_CHECK(gpuStreamSynchronize(r_stream[g]));
                 }
-                auto t1 = std::chrono::high_resolution_clock::now();
-                double ring_s = std::chrono::duration<double>(t1 - t0).count() / 10.0;
-                p2p_all_gbs = (double)RING_B / ring_s / 1e9; // per-GPU unidirectional bus BW under full participation
+            }
+            auto r0 = std::chrono::high_resolution_clock::now();
+            for (int r = 0; r < 10; ++r) {
                 for (int g = 0; g < n_g; ++g) {
+                    int peer = (g + 1) % n_g;
                     GPU_CHECK(gpuSetDevice(g));
-                    GPU_CHECK(gpuStreamDestroy(r_stream[g]));
-                    GPU_CHECK(gpuFree(r_src[g]));
-                    GPU_CHECK(gpuFree(r_dst[g]));
+                    k_copy_vec4<<<copy_blocks, 256, 0, r_stream[g]>>>(r_src[peer], r_dst[g], RING_B / 16);
                 }
             }
-            GPU_CHECK(gpuSetDevice(0));
+            GPU_CHECK(gpuGetLastError());
+            for (int g = 0; g < n_g; ++g) {
+                GPU_CHECK(gpuSetDevice(g));
+                GPU_CHECK(gpuStreamSynchronize(r_stream[g]));
+            }
+            auto r1 = std::chrono::high_resolution_clock::now();
+            double ring_s = std::chrono::duration<double>(r1 - r0).count() / 10.0;
+            p2p_all_gbs = (double)RING_B / ring_s / 1e9; // per-GPU unidirectional bus BW under full participation
+            for (int g = 0; g < n_g; ++g) {
+                GPU_CHECK(gpuSetDevice(g));
+                GPU_CHECK(gpuStreamDestroy(r_stream[g]));
+                GPU_CHECK(gpuFree(r_src[g]));
+                GPU_CHECK(gpuFree(r_dst[g]));
+            }
         }
+        GPU_CHECK(gpuSetDevice(0));
+        end_test(T_P2P, t0);
     }
 
-    printf("--- Memory Hierarchy -----------------------------------------------------\n");
-    printf("[1a] HBM Bandwidth (Coalesced R+W)  : %7.2f TB/s  (2.0 GiB R+W)\n", hbm_tbs);
-    printf("[1b] HBM Bandwidth (Read-Only)      : %7.2f TB/s  (1.0 GiB weight-stream upper bound)\n", hbm_read_tbs);
-    printf("[1c] HBM Bandwidth (Uncoalesced)    : %7.2f TB/s  (%.1fx cache-line waste)\n", bad_tbs, hbm_tbs / bad_tbs);
-    printf("[2]  L2 Cache Bandwidth             : %7.2f TB/s  (%zu MiB R+W in %.0f MiB L2)\n",
-           l2_tbs, (2 * L2_BYTES) / (1024 * 1024), l2_mib);
-    printf("[3]  Shared Memory / LDS Bandwidth  : %7.2f TB/s  (on-chip CU/SM scratchpad)\n\n", lds_tbs);
-
-    printf("--- Compute Ceilings -----------------------------------------------------\n");
-    printf("[4a] FP32 Vector ALU                : %7.1f TFLOP/s\n", valu_tflops);
-    printf("[4b] FP32 SFU (exp2/rsqrt)          : %7.1f TOP/s   (Softmax / RMSNorm / SiLU ceiling)\n", sfu_tops);
-    if (host_sup) {
-        printf("[5a] BF16 Matrix / Tensor Cores     : %7.1f TFLOP/s  (%.1fx over Vector ALU)\n",
-               mat_tflops, mat_tflops / valu_tflops);
-    } else {
-        printf("[5a] BF16 Matrix / Tensor Cores     : [compile with native arch flag]\n");
-    }
-    if (fp8_sup) {
-        printf("[5b] FP8  Matrix / Tensor Cores     : %7.1f TFLOP/s  (%.2fx BF16)\n",
-               fp8_tflops, host_sup ? (fp8_tflops / mat_tflops) : 0.0);
-    }
-    if (fp4_sup) {
-        printf("[5c] FP4 / MXFP4 Matrix Cores       : %7.1f TFLOP/s  (%.2fx BF16)\n",
-               fp4_tflops, host_sup ? (fp4_tflops / mat_tflops) : 0.0);
-    }
-    printf("\n");
-
-    printf("--- Dispatch & Interconnects ---------------------------------------------\n");
-    printf("[6a] CPU Async Enqueue Cost         : %7.2f us / launch\n", cpu_enq_us);
-    printf("[6b] GPU Eager Launch Floor         : %7.2f us / launch\n", eager_us);
-    printf("[6c] CUDA/HIP Graph Launch Floor    : %7.2f us / launch  (%.1fx lower gap)\n",
-           graph_us, eager_us / std::max(graph_us, 0.01));
-    printf("[7]  Pinned PCIe Host <-> GPU       : %7.1f GB/s H2D | %.1f GB/s D2H\n", h2d_gbs, d2h_gbs);
-    if (can_peer) {
-        printf("[8a] GPU0 <- GPU1 P2P (1-to-1)     : %7.1f GB/s unidirectional read\n", p2p_gbs);
-        if (p2p_all_gbs > 0.0) {
-            printf("[8b] All-GPU Ring P2P (%d GPUs)    : %7.1f GB/s per-GPU bus BW\n", std::min(dev_count, 16), p2p_all_gbs);
-        }
-    } else {
-        printf("[8]  GPU0 <- GPU1 P2P (NVLink/xGMI) : [run with >=2 GPUs to measure]\n");
-    }
-
-    // Full Latency-Bound -> L2 Cache Peak -> HBM Bandwidth-Bound sweep (4 KiB .. 2 GiB R+W)
+    // Full Latency-Bound -> Cache Peak -> HBM Bandwidth-Bound sweep (4 KiB .. 2 GiB R+W)
     const size_t SWEEP_RW_BYTES[] = {
         4ULL << 10,   16ULL << 10,  64ULL << 10,  256ULL << 10,
         1ULL << 20,   4ULL << 20,   16ULL << 20,  64ULL << 20,
         128ULL << 20, 256ULL << 20, 512ULL << 20, 1024ULL << 20, 2048ULL << 20
     };
     constexpr int N_SWEEP = sizeof(SWEEP_RW_BYTES) / sizeof(SWEEP_RW_BYTES[0]);
-    double sweep_us[N_SWEEP];
-    double sweep_tbs[N_SWEEP];
+    double sweep_us[N_SWEEP] = {};
+    double sweep_tbs[N_SWEEP] = {};
     double max_tbs = 0.01;
-
-    for (int s = 0; s < N_SWEEP; ++s) {
-        size_t rw_b  = SWEEP_RW_BYTES[s];
-        size_t buf_b = rw_b / 2;
-        size_t nv4   = std::max<size_t>(1, buf_b / 16);
-        int blk      = (int)std::min<size_t>((nv4 + 255) / 256, (size_t)copy_blocks);
-        int reps     = (rw_b <= (64ULL << 20)) ? 300 : 20;
-        float ms     = bench_gpu_ms(reps, [&]{ k_copy_vec4<<<blk, 256>>>(d_x, d_y, nv4); });
-        sweep_us[s]  = ms * 1000.0;
-        sweep_tbs[s] = rw_b / (ms * 1e-3) / 1e12;
-        max_tbs      = std::max(max_tbs, sweep_tbs[s]);
-    }
-
-    printf("\n--- Transfer Size Sweep: Latency-Bound -> L2 Cache Peak -> HBM Plateau ---\n");
-    printf("  %-10s | %8s | %9s | %-28s | Regime\n", "R+W Size", "Latency", "Bandwidth", "Relative Throughput");
-    printf("  -----------+----------+-----------+------------------------------+-----------------\n");
-    for (int s = 0; s < N_SWEEP; ++s) {
-        char sz[32];
-        format_bytes(SWEEP_RW_BYTES[s], sz, sizeof(sz));
-        int bars = (int)((sweep_tbs[s] / max_tbs) * 28.0 + 0.5);
-        char bar_str[32];
-        for (int b = 0; b < 28; ++b) bar_str[b] = (b < bars) ? '#' : '.';
-        bar_str[28] = '\0';
-
-        const char* regime = "HBM BW-Bound";
-        if (sweep_us[s] < eager_us * 3.0) {
-            regime = "Latency-Bound";
-        } else if (SWEEP_RW_BYTES[s] <= (size_t)(llc_mib * 1024.0 * 1024.0 * 0.9)) {
-            regime = llc_level >= 3 ? "LLC/MALL Peak" : "L2 Cache Peak";
+    if (run[T_SWEEP]) {
+        auto t0 = begin_test(T_SWEEP);
+        for (int s = 0; s < N_SWEEP; ++s) {
+            size_t rw_b  = SWEEP_RW_BYTES[s];
+            size_t buf_b = rw_b / 2;
+            size_t nv4   = std::max<size_t>(1, buf_b / 16);
+            int blk      = (int)std::min<size_t>((nv4 + 255) / 256, (size_t)copy_blocks);
+            int reps     = (rw_b <= (64ULL << 20)) ? 300 : 20;
+            float ms     = bench_gpu_ms(reps, [&]{ k_copy_vec4<<<blk, 256>>>(d_x, d_y, nv4); });
+            sweep_us[s]  = ms * 1000.0;
+            sweep_tbs[s] = rw_b / (ms * 1e-3) / 1e12;
+            max_tbs      = std::max(max_tbs, sweep_tbs[s]);
         }
-        printf("  %-10s | %6.1f us | %6.2f TB/s | [%s] | %s\n",
-               sz, sweep_us[s], sweep_tbs[s], bar_str, regime);
+        end_test(T_SWEEP, t0);
+    }
+    printf("\n");
+
+    // ---------------------------- Report ----------------------------
+    if (ran[T_HBM] || ran[T_L2] || ran[T_LDS]) {
+        printf("--- Memory Hierarchy -----------------------------------------------------\n");
+        if (ran[T_HBM]) {
+            printf("[1a] HBM Bandwidth (Coalesced R+W)  : %7.2f TB/s  (2.0 GiB R+W)\n", hbm_tbs);
+            printf("[1b] HBM Bandwidth (Read-Only)      : %7.2f TB/s  (1.0 GiB weight-stream upper bound)\n", hbm_read_tbs);
+            printf("[1c] HBM Bandwidth (Uncoalesced)    : %7.2f TB/s  (%.1fx cache-line waste)\n", bad_tbs, hbm_tbs / bad_tbs);
+        }
+        if (ran[T_L2]) {
+            printf("[2]  L2 Cache Bandwidth             : %7.2f TB/s  (%zu MiB R+W in %.0f MiB L2)\n",
+                   l2_tbs, (2 * L2_BYTES) / (1024 * 1024), l2_mib);
+        }
+        if (ran[T_LDS]) {
+            printf("[3]  Shared Memory / LDS Bandwidth  : %7.2f TB/s  (on-chip CU/SM scratchpad)\n", lds_tbs);
+        }
+        printf("\n");
     }
 
-    if (csv_path != nullptr) {
+    if (ran[T_VALU] || ran[T_SFU] || ran[T_BF16] || ran[T_FP8] || ran[T_FP4]) {
+        printf("--- Compute Ceilings -----------------------------------------------------\n");
+        if (ran[T_VALU]) printf("[4a] FP32 Vector ALU                : %7.1f TFLOP/s\n", valu_tflops);
+        if (ran[T_SFU])  printf("[4b] FP32 SFU (exp2/rsqrt)          : %7.1f TOP/s   (Softmax / RMSNorm / SiLU ceiling)\n", sfu_tops);
+        if (ran[T_BF16]) {
+            if (host_sup && ran[T_VALU]) {
+                printf("[5a] BF16 Matrix / Tensor Cores     : %7.1f TFLOP/s  (%.1fx over Vector ALU)\n",
+                       mat_tflops, mat_tflops / valu_tflops);
+            } else if (host_sup) {
+                printf("[5a] BF16 Matrix / Tensor Cores     : %7.1f TFLOP/s\n", mat_tflops);
+            } else {
+                printf("[5a] BF16 Matrix / Tensor Cores     : [compile with native arch flag]\n");
+            }
+        }
+        if (ran[T_FP8]) {
+            if (fp8_sup && host_sup) printf("[5b] FP8  Matrix / Tensor Cores     : %7.1f TFLOP/s  (%.2fx BF16)\n", fp8_tflops, fp8_tflops / mat_tflops);
+            else if (fp8_sup)        printf("[5b] FP8  Matrix / Tensor Cores     : %7.1f TFLOP/s\n", fp8_tflops);
+            else                     printf("[5b] FP8  Matrix / Tensor Cores     : [not supported on this arch]\n");
+        }
+        if (ran[T_FP4]) {
+            if (fp4_sup && host_sup) printf("[5c] FP4 / MXFP4 Matrix Cores       : %7.1f TFLOP/s  (%.2fx BF16)\n", fp4_tflops, fp4_tflops / mat_tflops);
+            else if (fp4_sup)        printf("[5c] FP4 / MXFP4 Matrix Cores       : %7.1f TFLOP/s\n", fp4_tflops);
+            else                     printf("[5c] FP4 / MXFP4 Matrix Cores       : [not supported on this arch]\n");
+        }
+        printf("\n");
+    }
+
+    if (ran[T_LAUNCH] || ran[T_PCIE] || run[T_P2P]) {
+        printf("--- Dispatch & Interconnects ---------------------------------------------\n");
+        if (ran[T_LAUNCH]) {
+            printf("[6a] CPU Async Enqueue Cost         : %7.2f us / launch\n", cpu_enq_us);
+            printf("[6b] GPU Eager Launch Floor         : %7.2f us / launch\n", eager_us);
+            printf("[6c] CUDA/HIP Graph Launch Floor    : %7.2f us / launch  (%.1fx lower gap)\n",
+                   graph_us, eager_us / std::max(graph_us, 0.01));
+        }
+        if (ran[T_PCIE]) {
+            printf("[7]  Pinned PCIe Host <-> GPU       : %7.1f GB/s H2D | %.1f GB/s D2H\n", h2d_gbs, d2h_gbs);
+        }
+        if (ran[T_P2P]) {
+            printf("[8a] GPU0 <- GPU1 P2P (1-to-1)     : %7.1f GB/s unidirectional read\n", p2p_gbs);
+            if (p2p_all_gbs > 0.0) {
+                printf("[8b] All-GPU Ring P2P (%d GPUs)    : %7.1f GB/s per-GPU bus BW\n", std::min(dev_count, 16), p2p_all_gbs);
+            }
+        } else if (run[T_P2P]) {
+            printf("[8]  GPU0 <- GPU1 P2P (NVLink/xGMI) : [run with >=2 peer-capable GPUs to measure]\n");
+        }
+    }
+
+    if (ran[T_SWEEP]) {
+        // Without the launch test, the 4 KiB point is a good proxy for the latency floor
+        double floor_us = ran[T_LAUNCH] ? eager_us : sweep_us[0];
+        printf("\n--- Transfer Size Sweep: Latency-Bound -> Cache Peak -> HBM Plateau ------\n");
+        printf("  %-10s | %8s | %9s | %-28s | Regime\n", "R+W Size", "Latency", "Bandwidth", "Relative Throughput");
+        printf("  -----------+----------+-----------+------------------------------+-----------------\n");
+        for (int s = 0; s < N_SWEEP; ++s) {
+            char sz[32];
+            format_bytes(SWEEP_RW_BYTES[s], sz, sizeof(sz));
+            int bars = (int)((sweep_tbs[s] / max_tbs) * 28.0 + 0.5);
+            char bar_str[32];
+            for (int b = 0; b < 28; ++b) bar_str[b] = (b < bars) ? '#' : '.';
+            bar_str[28] = '\0';
+
+            const char* regime = "HBM BW-Bound";
+            if (sweep_us[s] < floor_us * 3.0) {
+                regime = "Latency-Bound";
+            } else if (SWEEP_RW_BYTES[s] <= (size_t)(llc_mib * 1024.0 * 1024.0 * 0.9)) {
+                regime = llc_level >= 3 ? "LLC/MALL Peak" : "L2 Cache Peak";
+            }
+            printf("  %-10s | %6.1f us | %6.2f TB/s | [%s] | %s\n",
+                   sz, sweep_us[s], sweep_tbs[s], bar_str, regime);
+        }
+    }
+
+    if (ran[T_BF16] && host_sup && ran[T_HBM]) {
+        double ridge = mat_tflops / hbm_read_tbs;
+        printf("\n--- LLM Inference Roofline Implications ----------------------------------\n");
+        printf("  Empirical Ridge Points (vs Read-Only HBM %.2f TB/s):\n", hbm_read_tbs);
+        printf("    * BF16 : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", ridge, ridge * 1.0);
+        if (ran[T_FP8] && fp8_sup) {
+            double r8 = fp8_tflops / hbm_read_tbs;
+            printf("    * FP8  : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", r8, r8 * 0.5);
+        }
+        if (ran[T_FP4] && fp4_sup) {
+            double r4 = fp4_tflops / hbm_read_tbs;
+            printf("    * FP4  : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", r4, r4 * 0.25);
+        }
+        printf("    * Decode  (M << knee) : HBM-Bandwidth-Bound -> speed scales with weight compression & SpecDec\n");
+        printf("    * Prefill (M >= knee) : Matrix-Core-Bound   -> speed scales with TFLOP/s & Flash/Sparse Attn\n");
+        if (ran[T_LAUNCH]) {
+            printf("    * Tiny BS (bs = 1..4) : 400 eager launches cost ~%.2f ms vs ~%.2f ms with Graphs!\n",
+                   (400.0 * eager_us) / 1000.0, (400.0 * graph_us) / 1000.0);
+        }
+    }
+
+    const double total_s = secs_since(t_start);
+    printf("\n--- Timing (wall clock, incl. warmup + TDP soak) --------------------------\n");
+    printf("  %-8s %8.2f s\n", "setup", setup_s);
+    for (int t = 0; t < T_COUNT; ++t) {
+        if (ran[t]) printf("  %-8s %8.2f s\n", TESTS[t].name, t_sec[t]);
+    }
+    printf("  %-8s %8.2f s\n", "TOTAL", total_s);
+
+    if (csv_path != nullptr && ran[T_SWEEP]) {
         FILE* f = std::fopen(csv_path, "w");
         if (f) {
             std::fprintf(f, "device,rw_bytes,latency_us,bandwidth_tbs,l2_mib,hbm_tbs,bf16_tflops\n");
@@ -804,46 +1041,64 @@ int main(int argc, char** argv) {
     if (json_path != nullptr) {
         FILE* jf = std::fopen(json_path, "w");
         if (jf) {
-            std::fprintf(jf,
-                "{\n"
-                "  \"device\": \"%s\",\n"
-                "  \"backend\": \"%s\",\n"
-                "  \"visible_gpus\": %d,\n"
-                "  \"sms_or_cus\": %d,\n"
-                "  \"vram_gib\": %.2f,\n"
-                "  \"l2_mib\": %.2f,\n"
-                "  \"wave_size\": %d,\n"
-                "  \"hbm_tbs\": %.4f,\n"
-                "  \"hbm_read_tbs\": %.4f,\n"
-                "  \"hbm_uncoalesced_tbs\": %.4f,\n"
-                "  \"l2_tbs\": %.4f,\n"
-                "  \"shared_lds_tbs\": %.4f,\n"
-                "  \"fp32_valu_tflops\": %.2f,\n"
-                "  \"fp32_sfu_tops\": %.2f,\n"
-                "  \"bf16_matrix_tflops\": %.2f,\n"
-                "  \"fp8_matrix_tflops\": %.2f,\n"
-                "  \"fp4_matrix_tflops\": %.2f,\n"
-                "  \"cpu_enqueue_us\": %.3f,\n"
-                "  \"eager_launch_us\": %.3f,\n"
-                "  \"graph_launch_us\": %.3f,\n"
-                "  \"pcie_h2d_gbs\": %.2f,\n"
-                "  \"pcie_d2h_gbs\": %.2f,\n"
-                "  \"p2p_read_gbs\": %.2f,\n"
-                "  \"p2p_all_ring_gbs\": %.2f,\n",
-                prop.name, GPU_BACKEND_NAME, dev_count, sms, vram_gib, l2_mib,
-                GPU_WAVE_SIZE, hbm_tbs, hbm_read_tbs, bad_tbs, l2_tbs, lds_tbs,
-                valu_tflops, sfu_tops, mat_tflops, fp8_tflops, fp4_tflops,
-                cpu_enq_us, eager_us, graph_us, h2d_gbs, d2h_gbs, p2p_gbs, p2p_all_gbs);
+            // Metrics from skipped tests are written as null (not 0) so they can't be mistaken
+            // for "unsupported"; engine_roofline.py fills nulls from the closest preset.
+            auto num = [&](const char* key, bool have, double v, int prec) {
+                if (have) std::fprintf(jf, "  \"%s\": %.*f,\n", key, prec, v);
+                else      std::fprintf(jf, "  \"%s\": null,\n", key);
+            };
+            std::fprintf(jf, "{\n");
+            std::fprintf(jf, "  \"device\": %s,\n", json_str(prop.name).c_str());
+            std::fprintf(jf, "  \"backend\": %s,\n", json_str(GPU_BACKEND_NAME).c_str());
+            std::fprintf(jf, "  \"visible_gpus\": %d,\n", dev_count);
+            std::fprintf(jf, "  \"sms_or_cus\": %d,\n", sms);
+            std::fprintf(jf, "  \"vram_gib\": %.2f,\n", vram_gib);
+            std::fprintf(jf, "  \"l2_mib\": %.2f,\n", l2_mib);
+            std::fprintf(jf, "  \"llc_mib\": %.2f,\n", llc_mib);
+            std::fprintf(jf, "  \"llc_level\": %d,\n", llc_level);
+            std::fprintf(jf, "  \"wave_size\": %d,\n", GPU_WAVE_SIZE);
+            num("hbm_tbs",             ran[T_HBM],    hbm_tbs, 4);
+            num("hbm_read_tbs",        ran[T_HBM],    hbm_read_tbs, 4);
+            num("hbm_uncoalesced_tbs", ran[T_HBM],    bad_tbs, 4);
+            num("l2_tbs",              ran[T_L2],     l2_tbs, 4);
+            num("shared_lds_tbs",      ran[T_LDS],    lds_tbs, 4);
+            num("fp32_valu_tflops",    ran[T_VALU],   valu_tflops, 2);
+            num("fp32_sfu_tops",       ran[T_SFU],    sfu_tops, 2);
+            num("bf16_matrix_tflops",  ran[T_BF16],   mat_tflops, 2);
+            num("fp8_matrix_tflops",   ran[T_FP8],    fp8_tflops, 2);
+            num("fp4_matrix_tflops",   ran[T_FP4],    fp4_tflops, 2);
+            num("cpu_enqueue_us",      ran[T_LAUNCH], cpu_enq_us, 3);
+            num("eager_launch_us",     ran[T_LAUNCH], eager_us, 3);
+            num("graph_launch_us",     ran[T_LAUNCH], graph_us, 3);
+            num("pcie_h2d_gbs",        ran[T_PCIE],   h2d_gbs, 2);
+            num("pcie_d2h_gbs",        ran[T_PCIE],   d2h_gbs, 2);
+            num("p2p_read_gbs",        ran[T_P2P],    p2p_gbs, 2);
+            num("p2p_all_ring_gbs",    ran[T_P2P],    p2p_all_gbs, 2);
 
-            // Cache topology: l2_mib stays the raw device-reported L2; llc_mib is the cliff.
-            std::fprintf(jf, "  \"llc_mib\": %.2f,\n  \"llc_level\": %d,\n", llc_mib, llc_level);
-
-            // Which compiled branch produced each matrix number
+            // Which compiled branch produced each matrix number (null if not run)
+            auto kpath = [&](bool have, int code, const char* prec) {
+                return have ? json_str(kernel_path_name(code, prec)) : std::string("null");
+            };
             std::fprintf(jf, "  \"matrix_kernels\": {\n");
-            std::fprintf(jf, "    \"bf16\": %s,\n", json_str(kernel_path_name(host_sup, "bf16")).c_str());
-            std::fprintf(jf, "    \"fp8\": %s,\n",  json_str(kernel_path_name(fp8_sup,  "fp8")).c_str());
-            std::fprintf(jf, "    \"fp4\": %s\n",   json_str(kernel_path_name(fp4_sup,  "fp4")).c_str());
+            std::fprintf(jf, "    \"bf16\": %s,\n", kpath(ran[T_BF16], host_sup, "bf16").c_str());
+            std::fprintf(jf, "    \"fp8\": %s,\n",  kpath(ran[T_FP8],  fp8_sup,  "fp8").c_str());
+            std::fprintf(jf, "    \"fp4\": %s\n",   kpath(ran[T_FP4],  fp4_sup,  "fp4").c_str());
             std::fprintf(jf, "  },\n");
+
+            // Selection + wall-clock timing
+            std::fprintf(jf, "  \"tests_run\": [");
+            bool first = true;
+            for (int t = 0; t < T_COUNT; ++t) {
+                if (!ran[t]) continue;
+                std::fprintf(jf, "%s\"%s\"", first ? "" : ", ", TESTS[t].name);
+                first = false;
+            }
+            std::fprintf(jf, "],\n");
+            std::fprintf(jf, "  \"timing_s\": {\n    \"setup\": %.3f,\n", setup_s);
+            for (int t = 0; t < T_COUNT; ++t) {
+                if (ran[t]) std::fprintf(jf, "    \"%s\": %.3f,\n", TESTS[t].name, t_sec[t]);
+            }
+            std::fprintf(jf, "    \"total\": %.3f\n  },\n", secs_since(t_start));
 
             // Software stack + firmware that produced these numbers
             std::fprintf(jf, "  \"run\": {\n");
@@ -869,32 +1124,8 @@ int main(int argc, char** argv) {
             printf("Saved empirical hardware JSON to: %s\n", json_path);
         }
     }
-
-    if (host_sup) {
-        double ridge = (mat_tflops * 1e12) / (hbm_read_tbs * 1e12);
-        double bf16_batch_knee = ridge * 1.0;
-        printf("\n--- LLM Inference Roofline Implications ----------------------------------\n");
-        printf("  Empirical Ridge Points (vs Read-Only HBM %.2f TB/s):\n", hbm_read_tbs);
-        printf("    * BF16 : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", ridge, bf16_batch_knee);
-        if (fp8_sup) {
-            double r8 = (fp8_tflops * 1e12) / (hbm_read_tbs * 1e12);
-            printf("    * FP8  : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", r8, r8 * 0.5);
-        }
-        if (fp4_sup) {
-            double r4 = (fp4_tflops * 1e12) / (hbm_read_tbs * 1e12);
-            printf("    * FP4  : %4.0f FLOPs/B  -> Linear Batch Knee M ~= %.0f tokens\n", r4, r4 * 0.25);
-        }
-        printf("    * Decode  (M << knee) : HBM-Bandwidth-Bound -> speed scales with weight compression & SpecDec\n");
-        printf("    * Prefill (M >= knee) : Matrix-Core-Bound   -> speed scales with TFLOP/s & Flash/Sparse Attn\n");
-        printf("    * Tiny BS (bs = 1..4) : 400 eager launches cost ~%.2f ms vs ~%.2f ms with Graphs!\n",
-               (400.0 * eager_us) / 1000.0, (400.0 * graph_us) / 1000.0);
-    }
     printf("==========================================================================\n");
 
-    GPU_CHECK(gpuEventDestroy(e0));
-    GPU_CHECK(gpuEventDestroy(e1));
-    GPU_CHECK(gpuGraphExecDestroy(graph_exec));
-    GPU_CHECK(gpuGraphDestroy(graph));
     GPU_CHECK(gpuStreamDestroy(tmp_s));
     GPU_CHECK(gpuFree(d_sup));
     GPU_CHECK(gpuFree(d_x));
