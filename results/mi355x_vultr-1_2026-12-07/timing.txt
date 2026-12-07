@@ -1,0 +1,10 @@
+gpu_roofline rc=0 wall=2s
+partial rc=0 wall=0s
+01_hbm_coalescing rc=0 wall=1s
+02_cache_and_shared_mem rc=0 wall=0s
+03_valu_vs_matrix_cores rc=0 wall=1s
+04_launch_floor_and_graphs rc=0 wall=0s
+05_pcie_and_p2p_links rc=0 wall=1s
+hw_mi355x.json valid
+hw_partial.json valid
+job wall=6s

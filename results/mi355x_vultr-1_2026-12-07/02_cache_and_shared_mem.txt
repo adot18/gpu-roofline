@@ -1,0 +1,7 @@
+[L2->HBM] Copy    8 MiB (R+W =   16 MiB)     :   4.61 TB/s
+[L2->HBM] Copy   32 MiB (R+W =   64 MiB)     :   6.39 TB/s
+[L2->HBM] Copy  128 MiB (R+W =  256 MiB)     :   6.83 TB/s
+[L2->HBM] Copy  256 MiB (R+W =  512 MiB)     :   5.16 TB/s
+[L2->HBM] Copy 1024 MiB (R+W = 2048 MiB)     :   4.56 TB/s
+[SRAM] __shared__ conflict-free (stride=1)   :  61.83 TB/s
+[SRAM] __shared__ bank-conflict  (stride=8)  :  19.17 TB/s

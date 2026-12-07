@@ -1,0 +1,66 @@
+
+
+============================ ROCm System Management Interface ============================
+=============================== Current clock frequencies ================================
+GPU[0]		: fclk clock level: 0: (1250Mhz)
+GPU[0]		: mclk clock level: 0: (2000Mhz)
+GPU[0]		: sclk clock level: 1: (260Mhz)
+GPU[0]		: socclk clock level: S: (41Mhz)
+GPU[1]		: fclk clock level: 0: (1250Mhz)
+GPU[1]		: mclk clock level: 0: (2000Mhz)
+GPU[1]		: sclk clock level: 1: (257Mhz)
+GPU[1]		: socclk clock level: S: (41Mhz)
+GPU[2]		: fclk clock level: 0: (1250Mhz)
+GPU[2]		: mclk clock level: 0: (2000Mhz)
+GPU[2]		: sclk clock level: 1: (238Mhz)
+GPU[2]		: socclk clock level: S: (41Mhz)
+GPU[3]		: fclk clock level: 0: (1250Mhz)
+GPU[3]		: mclk clock level: 0: (2000Mhz)
+GPU[3]		: sclk clock level: 1: (255Mhz)
+GPU[3]		: socclk clock level: 0: (1200Mhz)
+GPU[4]		: fclk clock level: 0: (1250Mhz)
+GPU[4]		: mclk clock level: 0: (2000Mhz)
+GPU[4]		: sclk clock level: 1: (244Mhz)
+GPU[4]		: socclk clock level: S: (41Mhz)
+GPU[5]		: fclk clock level: 0: (1250Mhz)
+GPU[5]		: mclk clock level: 0: (2000Mhz)
+GPU[5]		: sclk clock level: 1: (234Mhz)
+GPU[5]		: socclk clock level: S: (42Mhz)
+GPU[6]		: fclk clock level: 0: (1250Mhz)
+GPU[6]		: mclk clock level: 0: (2000Mhz)
+GPU[6]		: sclk clock level: 1: (245Mhz)
+GPU[6]		: socclk clock level: S: (41Mhz)
+GPU[7]		: fclk clock level: 0: (1250Mhz)
+GPU[7]		: mclk clock level: 0: (2000Mhz)
+GPU[7]		: sclk clock level: 1: (240Mhz)
+GPU[7]		: socclk clock level: S: (41Mhz)
+==========================================================================================
+=================================== Power Consumption ====================================
+GPU[0]		: Current Socket Graphics Package Power (W): 231.0
+GPU[1]		: Current Socket Graphics Package Power (W): 240.0
+GPU[2]		: Current Socket Graphics Package Power (W): 236.0
+GPU[3]		: Current Socket Graphics Package Power (W): 242.0
+GPU[4]		: Current Socket Graphics Package Power (W): 235.0
+GPU[5]		: Current Socket Graphics Package Power (W): 231.0
+GPU[6]		: Current Socket Graphics Package Power (W): 238.0
+GPU[7]		: Current Socket Graphics Package Power (W): 238.0
+==========================================================================================
+=================================== % time GPU is busy ===================================
+GPU[0]		: GPU use (%): 2
+GPU[0]		: GFX Activity: 3296957240
+GPU[1]		: GPU use (%): 2
+GPU[1]		: GFX Activity: 1057113979
+GPU[2]		: GPU use (%): 2
+GPU[2]		: GFX Activity: 3639384101
+GPU[3]		: GPU use (%): 2
+GPU[3]		: GFX Activity: 1643430932
+GPU[4]		: GPU use (%): 2
+GPU[4]		: GFX Activity: 1704391531
+GPU[5]		: GPU use (%): 2
+GPU[5]		: GFX Activity: 659918750
+GPU[6]		: GPU use (%): 2
+GPU[6]		: GFX Activity: 3020634179
+GPU[7]		: GPU use (%): 2
+GPU[7]		: GFX Activity: 3775339536
+==========================================================================================
+================================== End of ROCm SMI Log ===================================

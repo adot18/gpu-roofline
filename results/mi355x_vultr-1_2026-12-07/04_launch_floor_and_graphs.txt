@@ -1,0 +1,3 @@
+[1] CPU Enqueue Time (host loop) :   2.23 us / kernel
+[2] Eager GPU Execution Floor    :   2.23 us / kernel  (400-op step = 0.89 ms)
+[3] Graph Replay Execution Floor :   1.64 us / kernel  (400-op step = 0.65 ms)

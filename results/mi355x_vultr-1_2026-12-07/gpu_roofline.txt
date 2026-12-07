@@ -1,0 +1,88 @@
+==========================================================================
+  GPU Roofline Probe (AMD ROCm / HIP)
+  Device 0 : AMD Instinct MI355X [gfx950:sramecc+:xnack-] @ 0000:75:00.0  (8 GPUs visible)
+  Arch     : 256 SMs/CUs | 288.0 GiB HBM/VRAM | 4.0 MiB L2 | 256 MiB LLC (L3) | Wave=64
+  Software : amdgpu driver 6.14.14 | runtime 70051831 | driver API 70051831 | built with HIP 7.0.51831 | ROCm 7.0.0
+  Tests    : hbm,l2,lds,valu,sfu,bf16,fp8,fp4,launch,pcie,p2p,sweep
+==========================================================================
+
+  ... running hbm        0.03 s
+  ... running l2         0.00 s
+  ... running lds        0.00 s
+  ... running valu       0.01 s
+  ... running sfu        0.02 s
+  ... running bf16       0.03 s
+  ... running fp8        0.01 s
+  ... running fp4        0.01 s
+  ... running launch     0.03 s
+  ... running pcie       0.14 s
+  ... running p2p        0.79 s
+  ... running sweep      0.03 s
+
+--- Memory Hierarchy -----------------------------------------------------
+[1a] HBM Bandwidth (Coalesced R+W)  :    4.78 TB/s  (2.0 GiB R+W)
+[1b] HBM Bandwidth (Read-Only)      :    6.44 TB/s  (1.0 GiB weight-stream upper bound)
+[1c] HBM Bandwidth (Uncoalesced)    :    0.46 TB/s  (10.5x cache-line waste)
+[2]  L2 Cache Bandwidth             :    3.26 TB/s  (8 MiB R+W in 4 MiB L2)
+[3]  Shared Memory / LDS Bandwidth  :   61.37 TB/s  (on-chip CU/SM scratchpad)
+
+--- Compute Ceilings -----------------------------------------------------
+[4a] FP32 Vector ALU                :    72.6 TFLOP/s
+[4b] FP32 SFU (exp2/rsqrt)          :     5.8 TOP/s   (Softmax / RMSNorm / SiLU ceiling)
+[5a] BF16 Matrix / Tensor Cores     :  2378.6 TFLOP/s  (32.8x over Vector ALU)
+[5b] FP8  Matrix / Tensor Cores     :  4918.4 TFLOP/s  (2.07x BF16)
+[5c] FP4 / MXFP4 Matrix Cores       :  8064.2 TFLOP/s  (3.39x BF16)
+
+--- Dispatch & Interconnects ---------------------------------------------
+[6a] CPU Async Enqueue Cost         :    2.30 us / launch
+[6b] GPU Eager Launch Floor         :    2.61 us / launch
+[6c] CUDA/HIP Graph Launch Floor    :    1.60 us / launch  (1.6x lower gap)
+[7]  Pinned PCIe Host <-> GPU       :    57.1 GB/s H2D | 56.6 GB/s D2H
+[8a] GPU0 <- GPU1 P2P (1-to-1)     :    68.0 GB/s unidirectional read
+[8b] All-GPU Ring P2P (8 GPUs)    :    43.8 GB/s per-GPU bus BW
+
+--- Transfer Size Sweep: Latency-Bound -> Cache Peak -> HBM Plateau ------
+  R+W Size   |  Latency | Bandwidth | Relative Throughput          | Regime
+  -----------+----------+-----------+------------------------------+-----------------
+     4 KiB   |    2.4 us |   0.00 TB/s | [............................] | Latency-Bound
+    16 KiB   |    2.8 us |   0.01 TB/s | [............................] | Latency-Bound
+    64 KiB   |    3.0 us |   0.02 TB/s | [............................] | Latency-Bound
+   256 KiB   |    3.0 us |   0.09 TB/s | [............................] | Latency-Bound
+     1 MiB   |    3.0 us |   0.35 TB/s | [#...........................] | Latency-Bound
+     4 MiB   |    2.9 us |   1.43 TB/s | [######......................] | Latency-Bound
+    16 MiB   |    3.5 us |   4.85 TB/s | [####################........] | Latency-Bound
+    64 MiB   |   10.5 us |   6.39 TB/s | [##########################..] | LLC/MALL Peak
+   128 MiB   |   20.3 us |   6.60 TB/s | [###########################.] | LLC/MALL Peak
+   256 MiB   |   39.2 us |   6.85 TB/s | [############################] | HBM BW-Bound
+   512 MiB   |  101.4 us |   5.30 TB/s | [######################......] | HBM BW-Bound
+     1 GiB   |  217.4 us |   4.94 TB/s | [####################........] | HBM BW-Bound
+     2 GiB   |  451.7 us |   4.75 TB/s | [###################.........] | HBM BW-Bound
+
+--- LLM Inference Roofline Implications ----------------------------------
+  Empirical Ridge Points (vs Read-Only HBM 6.44 TB/s):
+    * BF16 :  369 FLOPs/B  -> Linear Batch Knee M ~= 369 tokens
+    * FP8  :  764 FLOPs/B  -> Linear Batch Knee M ~= 382 tokens
+    * FP4  : 1252 FLOPs/B  -> Linear Batch Knee M ~= 313 tokens
+    * Decode  (M << knee) : HBM-Bandwidth-Bound -> speed scales with weight compression & SpecDec
+    * Prefill (M >= knee) : Matrix-Core-Bound   -> speed scales with TFLOP/s & Flash/Sparse Attn
+    * Tiny BS (bs = 1..4) : 400 eager launches cost ~1.05 ms vs ~0.64 ms with Graphs!
+
+--- Timing (wall clock, incl. warmup + TDP soak) --------------------------
+  setup        0.44 s
+  hbm          0.03 s
+  l2           0.00 s
+  lds          0.00 s
+  valu         0.01 s
+  sfu          0.02 s
+  bf16         0.03 s
+  fp8          0.01 s
+  fp4          0.01 s
+  launch       0.03 s
+  pcie         0.14 s
+  p2p          0.79 s
+  sweep        0.03 s
+  TOTAL        1.56 s
+
+Saved CSV sweep to: runs/17884/mi355x.csv
+Saved empirical hardware JSON to: runs/17884/hw_mi355x.json
+==========================================================================

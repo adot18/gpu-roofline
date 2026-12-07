@@ -1,0 +1,28 @@
+==========================================================================
+  GPU Roofline Probe (AMD ROCm / HIP)
+  Device 0 : AMD Instinct MI355X [gfx950:sramecc+:xnack-] @ 0000:75:00.0  (8 GPUs visible)
+  Arch     : 256 SMs/CUs | 288.0 GiB HBM/VRAM | 4.0 MiB L2 | 256 MiB LLC (L3) | Wave=64
+  Software : amdgpu driver 6.14.14 | runtime 70051831 | driver API 70051831 | built with HIP 7.0.51831 | ROCm 7.0.0
+  Tests    : hbm,launch
+==========================================================================
+
+  ... running hbm        0.03 s
+  ... running launch     0.03 s
+
+--- Memory Hierarchy -----------------------------------------------------
+[1a] HBM Bandwidth (Coalesced R+W)  :    4.66 TB/s  (2.0 GiB R+W)
+[1b] HBM Bandwidth (Read-Only)      :    6.31 TB/s  (1.0 GiB weight-stream upper bound)
+[1c] HBM Bandwidth (Uncoalesced)    :    0.46 TB/s  (10.2x cache-line waste)
+
+--- Dispatch & Interconnects ---------------------------------------------
+[6a] CPU Async Enqueue Cost         :    2.23 us / launch
+[6b] GPU Eager Launch Floor         :    2.68 us / launch
+[6c] CUDA/HIP Graph Launch Floor    :    1.50 us / launch  (1.8x lower gap)
+
+--- Timing (wall clock, incl. warmup + TDP soak) --------------------------
+  setup        0.24 s
+  hbm          0.03 s
+  launch       0.03 s
+  TOTAL        0.30 s
+Saved empirical hardware JSON to: runs/17884/hw_partial.json
+==========================================================================
